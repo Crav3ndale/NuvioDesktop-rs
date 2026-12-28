@@ -167,9 +167,7 @@ impl Fixture {
                 }
                 let mut body = vec![0; content_length];
                 reader.read_exact(&mut body).unwrap();
-                // The picture is asked for without the sign-in. Asking with it is refused below.
-                let picture = !plex && target.path() == "/emby/Items/shared-movie/Images/Primary";
-                if picture && !authorized && !mixed {
+                let write_png = |stream: &mut std::net::TcpStream| {
                     let mut picture = std::io::Cursor::new(Vec::new());
                     image::RgbaImage::from_pixel(40, 60, image::Rgba([82, 151, 196, 255]))
                         .write_to(&mut picture, image::ImageFormat::Png)
@@ -180,6 +178,24 @@ impl Fixture {
                         picture.get_ref().len()
                     );
                     let _ = stream.write_all(picture.get_ref());
+                };
+                // The Emby picture is asked for without the sign-in. Asking with it is refused below.
+                let picture = !plex && target.path() == "/emby/Items/shared-movie/Images/Primary";
+                if picture && !authorized && !mixed {
+                    write_png(&mut stream);
+                    continue;
+                }
+                // Plex artwork stays unsigned until ImageCache fetches it with X-Plex-Token.
+                if plex && target.path() == "/library/metadata/shared-movie/thumb" {
+                    if !authorized || mixed {
+                        refused2.fetch_add(1, Ordering::Relaxed);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        write_png(&mut stream);
+                    }
                     continue;
                 }
                 requests2.fetch_add(1, Ordering::Relaxed);
@@ -291,6 +307,12 @@ impl Fixture {
                             json!({"MediaSources":[emby_source(if changed {"different-emby-source"}else{"selected-emby-source"})],"PlaySessionId":"fixture-playback"}),
                         )
                     }
+                    (true, "GET", "/:/timeline" | "/video/:/transcode/universal/stop")
+                    | (
+                        false,
+                        "POST",
+                        "/Sessions/Playing" | "/Sessions/Playing/Progress" | "/Sessions/Playing/Stopped",
+                    ) => Some(json!({})),
                     _ => None,
                 };
                 let status = if result.is_some() {
@@ -426,13 +448,18 @@ fn real_desktop_saved_plex_emby_scoped_relay_playback_and_back() {
                 Some(if provider == PLEX_ID { "2024" } else { "2025" })
             );
             assert_eq!(m.description.as_deref(), Some("Fixture plot [hidden]"));
-            // Emby's pictures need no sign-in. An address with the token in it is dropped.
-            assert_eq!(m.poster.is_some(), provider == EMBY_ID);
-            assert!(
-                m.poster
-                    .iter()
-                    .all(|url| url.starts_with(&listener.base) && !url.contains(EMBY_TOKEN))
-            );
+            // Emby's pictures need no sign-in; Plex's carry an unsigned marker until fetched.
+            assert!(m.poster.is_some());
+            assert!(m.poster.iter().all(|url| {
+                url.starts_with(&listener.base) && !url.contains(PLEX_TOKEN) && !url.contains(EMBY_TOKEN)
+            }));
+            if provider == PLEX_ID {
+                assert!(
+                    m.poster
+                        .as_deref()
+                        .is_some_and(|url| url.ends_with(&format!("#nuvio-plex={identity}")))
+                );
+            }
             assert!(ServerItemRef::parse(Some(&m.id)).is_some_and(|r| r.connection_id == identity));
         });
         click(&mut app, win, ("details-play", 0));
@@ -460,7 +487,7 @@ fn real_desktop_saved_plex_emby_scoped_relay_playback_and_back() {
             v.output.frame.is_some() && v.output.playback.position_ms > 0
         });
         act(&mut app, win, |v, _| {
-            let lease = v.app().active.as_ref().unwrap()._server.as_ref().unwrap();
+            let lease = v.app().active.as_ref().unwrap().server.as_ref().unwrap();
             let parsed = url::Url::parse(lease.url()).unwrap();
             assert_eq!(parsed.host_str(), Some("127.0.0.1"));
             assert!(parsed.path().starts_with("/media/") && parsed.query().is_none());
