@@ -186,7 +186,15 @@ impl Fixture {
                     continue;
                 }
                 // Plex artwork stays unsigned until ImageCache fetches it with X-Plex-Token.
-                if plex && target.path() == "/library/metadata/shared-movie/thumb" {
+                let plex_picture = plex
+                    && (target.path() == "/library/metadata/shared-movie/thumb"
+                        || (target.path() == "/photo/:/transcode"
+                            && query("url").as_deref() == Some("/library/metadata/shared-movie/thumb")));
+                if plex_picture {
+                    if let Some(query_token) = query("x-plex-token") {
+                        authorized |= query_token == token;
+                        mixed |= query_token == other;
+                    }
                     if !authorized || mixed {
                         refused2.fetch_add(1, Ordering::Relaxed);
                         let _ = write!(
@@ -311,7 +319,9 @@ impl Fixture {
                     | (
                         false,
                         "POST",
-                        "/Sessions/Playing" | "/Sessions/Playing/Progress" | "/Sessions/Playing/Stopped",
+                        "/emby/Sessions/Playing"
+                            | "/emby/Sessions/Playing/Progress"
+                            | "/emby/Sessions/Playing/Stopped",
                     ) => Some(json!({})),
                     _ => None,
                 };
