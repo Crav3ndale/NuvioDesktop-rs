@@ -515,6 +515,10 @@ fn real_desktop_saved_plex_emby_scoped_relay_playback_and_back() {
         wait(&mut app, win, "back to the same streams", |v| {
             v.commands.is_none()
                 && matches!(&v.app().page,Page::Streams{meta,..} if meta.id==parent)
+                && v.app()
+                    .finishing
+                    .iter()
+                    .all(|job| futures::FutureExt::now_or_never(job.clone()).is_some())
         });
         assert!(act(&mut app, win, |v, _| v.app().active.is_none()));
         // Change just the blob/source identity in the saved-profile provider's
