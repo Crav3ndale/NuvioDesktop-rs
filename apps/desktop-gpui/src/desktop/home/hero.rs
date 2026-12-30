@@ -92,14 +92,40 @@ pub(in crate::desktop) fn persistent_background(a: &Desktop) -> Option<Div> {
         return Some(div().absolute().inset_0().bg(rgb(hero_background_color(a))));
     }
     let (at, _) = a.home.pager.position(frame_clock::now());
-    let pictures: Vec<_> = [(at.floor(), 1.), (at.floor() + 1., at - at.floor())]
-        .into_iter()
-        .filter(|(_, alpha)| *alpha > 0.)
-        .filter_map(|(page, alpha)| {
-            let item = &a.home.slides[wrapped(page, a.home.slides.len())];
-            Some((picture_of(item)?, alpha))
-        })
-        .collect();
+    let current = a
+        .home
+        .slides
+        .get(wrapped(at.floor(), a.home.slides.len()))
+        .and_then(picture_of);
+    let previous = if let Some(url) = current {
+        if a.artwork.has_cinematic_backdrop(url) {
+            *a.home.backdrop_url.borrow_mut() = Some(url.clone());
+            None
+        } else {
+            a.home
+                .backdrop_url
+                .borrow()
+                .clone()
+                .filter(|prev| prev != url && a.artwork.has_cinematic_backdrop(prev))
+        }
+    } else {
+        None
+    };
+    let mut pictures: Vec<(&String, f32)> = Vec::new();
+    if let Some(prev) = &previous {
+        pictures.push((prev, 1.));
+    }
+    for (page, alpha) in [(at.floor(), 1.), (at.floor() + 1., at - at.floor())] {
+        if alpha > 0.
+            && let Some(url) = a
+                .home
+                .slides
+                .get(wrapped(page, a.home.slides.len()))
+                .and_then(picture_of)
+        {
+            pictures.push((url, alpha));
+        }
+    }
     Some(blurred(a, base_background(a), &pictures))
 }
 
@@ -172,7 +198,19 @@ fn backdrop(
         .and_then(picture_of)
         .filter(|_| cache.is_some())
         .is_none_or(|url| a.artwork.variant_outcome(url, 1920).is_some());
-    if let Some(kind) = pending_kind(true, true, false, still && !plays && !arrived, false) {
+    let has_previous = cinematic
+        && a.home
+            .backdrop_url
+            .borrow()
+            .as_ref()
+            .is_some_and(|url| a.artwork.has_cinematic_backdrop(url));
+    if let Some(kind) = pending_kind(
+        true,
+        true,
+        false,
+        still && !plays && !arrived && !has_previous,
+        false,
+    ) {
         view = view.child(
             placeholder(kind, waiting())
                 .absolute()

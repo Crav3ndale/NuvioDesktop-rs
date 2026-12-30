@@ -32,6 +32,7 @@ pub(super) type Key = (String, u32, bool);
 pub(super) struct Entry {
     pub(super) used: Used,
     pub(super) image: Option<Arc<RenderImage>>,
+    pub(super) blurred: Option<Arc<RenderImage>>,
     pub(super) bytes: usize,
     pub(super) dominant_rgb: Option<u32>,
     /// The file of a picture that moves.
@@ -50,6 +51,7 @@ impl Entry {
         Self {
             used,
             image: None,
+            blurred: None,
             bytes: 0,
             dominant_rgb: None,
             moving: None,
@@ -136,7 +138,9 @@ impl State {
                 }
             }
         }
-        gone.into_iter().filter_map(|old| old.image).collect()
+        gone.into_iter()
+            .flat_map(|old| old.image.into_iter().chain(old.blurred))
+            .collect()
     }
 
     /// What the last frame would have shown, had it not failed, and is asked for again now.
@@ -179,6 +183,7 @@ mod tests {
         Entry {
             used: Used(used, true),
             image: Some(Arc::new(RenderImage::new([image::Frame::new(pixels)]))),
+            blurred: None,
             bytes,
             dominant_rgb: None,
             moving: None,

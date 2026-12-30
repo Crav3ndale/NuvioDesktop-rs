@@ -183,6 +183,14 @@ impl Artwork {
     pub(super) fn has_blurred_variant(&self, url: &str, edge: u32) -> bool {
         self.there(&(url.to_owned(), edge, true))
     }
+
+    pub(super) fn has_cinematic_backdrop(&self, url: &str) -> bool {
+        self.0
+            .borrow()
+            .ready
+            .get(&(url.to_owned(), WIDE_EDGE, false))
+            .is_some_and(|entry| entry.blurred.is_some())
+    }
     #[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
     pub(super) fn resource_counts(&self) -> (usize, usize, usize) {
         let state = self.0.borrow();
@@ -196,7 +204,10 @@ impl Artwork {
         let old = std::mem::take(&mut *previous.borrow_mut());
         for e in old.ready.into_values() {
             if let Some(i) = e.image {
-                cx.drop_image(i, None)
+                cx.drop_image(i, None);
+            }
+            if let Some(b) = e.blurred {
+                cx.drop_image(b, None);
             }
         }
         for (_, player) in old.players {
@@ -434,6 +445,32 @@ impl Artwork {
 
     pub(super) fn spoiler_panel(&self, cache: ImageCache, url: String, edge: u32, radius: f32) -> Canvas<()> {
         self.spoiler_corners(cache, url, edge, px(radius).into())
+    }
+    /// The blurred Cinematic backdrop derived from the same `WIDE_EDGE` decode as the hero banner.
+    pub(super) fn cinematic_backdrop(&self, cache: ImageCache, url: String) -> Canvas<()> {
+        let state = self.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window: &mut Window, cx| {
+                if !window.content_mask().bounds.intersects(&bounds) {
+                    return;
+                }
+                let key: Key = (url.clone(), WIDE_EDGE, false);
+                if state.look_for(key.clone(), Need::Drawn, 0, &cache, cx).is_none() {
+                    return;
+                }
+                let image = state
+                    .0
+                    .borrow()
+                    .ready
+                    .get(&key)
+                    .and_then(|entry| entry.blurred.clone());
+                if let Some(image) = image {
+                    let placement = ObjectFit::Cover.get_bounds(bounds, image.size(0));
+                    let _ = window.paint_image(bounds, placement, px(0.).into(), image, 0, false);
+                }
+            },
+        )
     }
     pub(super) fn spoiler_corners(
         &self,
@@ -800,6 +837,9 @@ impl State {
             if let Some(image) = old.image {
                 cx.drop_image(image, None);
             }
+            if let Some(blurred) = old.blurred {
+                cx.drop_image(blurred, None);
+            }
         }
         for old in self.make_room(made.bytes) {
             cx.drop_image(old, None);
@@ -808,6 +848,7 @@ impl State {
         let entry = Entry {
             used,
             image: Some(made.image),
+            blurred: made.blurred,
             bytes: made.bytes,
             dominant_rgb,
             moving: made.moving,
@@ -827,6 +868,7 @@ struct Decoded {
     larger: bool,
     moving: Option<Arc<[u8]>>,
     image: Arc<RenderImage>,
+    blurred: Option<Arc<RenderImage>>,
     dominant_rgb: Option<u32>,
 }
 /// `rememberPainterDominantColorState`: the color most of the picture has, as the release counts it.
@@ -880,6 +922,7 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool) -> Option<Decoded> {
             } else {
                 image
             }),
+            blurred: None,
             dominant_rgb: None,
         });
     }
@@ -911,17 +954,77 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool) -> Option<Decoded> {
         };
         image = image::imageops::blur(&image, strength);
     }
+    let blurred = counts.then(|| blur_backdrop(&image)).flatten();
     // A page's backdrop and a hidden picture stay still.
     let moving = (edge < WIDE_EDGE && !blur && moving::moves(&file)).then_some(file);
-    let bytes = image.as_raw().len() + moving.as_ref().map_or(0, |file| file.len());
+    let bytes = image.as_raw().len()
+        + blurred.as_ref().map_or(0, |b| b.as_raw().len())
+        + moving.as_ref().map_or(0, |file| file.len());
     Some(Decoded {
         bytes,
         rough: false,
         larger,
         moving,
         image: drawable(image),
+        blurred: blurred.map(drawable),
         dominant_rgb,
     })
+}
+
+/// Match upstream `sampleArtwork` + `blurBackdropPixels`: downsample to ~12,544 px and run a
+/// 3-pass separable clamped-edge box blur.
+fn blur_backdrop(original: &image::RgbaImage) -> Option<image::RgbaImage> {
+    let area = f64::from(original.width()) * f64::from(original.height());
+    let scale = (12_544.0_f64 / area).sqrt().min(1.0);
+    let width = ((f64::from(original.width()) * scale).ceil() as u32).max(1);
+    let height = ((f64::from(original.height()) * scale).ceil() as u32).max(1);
+    let mut image = scale::bilinear_rgba(original, (width, height))?;
+    let (w, h) = (width as usize, height as usize);
+    let radius = (w.min(h) / 12).max(2);
+    let count = (radius * 2 + 1) as u32;
+    let pixels = image.as_mut();
+    let mut scratch = vec![0u8; pixels.len()];
+    for _ in 0..3 {
+        box_blur_pass(pixels, &mut scratch, w, h, radius, count, true);
+        box_blur_pass(&scratch, pixels, w, h, radius, count, false);
+    }
+    Some(image)
+}
+
+fn box_blur_pass(
+    source: &[u8],
+    target: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    count: u32,
+    horizontal: bool,
+) {
+    let (len, lines, step, line_step) = if horizontal {
+        (width, height, 4, width * 4)
+    } else {
+        (height, width, width * 4, 4)
+    };
+    let last = len - 1;
+    for line in 0..lines {
+        let base = line * line_step;
+        let mut sums = [0u32; 4];
+        for offset in -(radius as isize)..=(radius as isize) {
+            let idx = base + offset.clamp(0, last as isize) as usize * step;
+            for c in 0..4 {
+                sums[c] += u32::from(source[idx + c]);
+            }
+        }
+        for pos in 0..len {
+            let dst = base + pos * step;
+            let leaving = base + pos.saturating_sub(radius) * step;
+            let entering = base + (pos + radius + 1).min(last) * step;
+            for c in 0..4 {
+                target[dst + c] = (sums[c] / count) as u8;
+                sums[c] = sums[c] + u32::from(source[entering + c]) - u32::from(source[leaving + c]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1024,5 +1127,25 @@ mod tests {
         let obscured = obscured.image.as_bytes(0).unwrap();
         assert!(obscured[index] > 80 && obscured[index + 4] < 180);
         assert_eq!(obscured[index + 3], 255);
+    }
+    #[test]
+    fn cinematic_backdrop_uses_upstream_area_and_box_blur() {
+        let image = image::RgbaImage::from_fn(1600, 900, |x, _| {
+            let value = if x < 800 { 0 } else { 255 };
+            image::Rgba([value, value, value, 255])
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let backdrop = decode(bytes.into_inner(), WIDE_EDGE, WIDE_EDGE, false).unwrap();
+        let hero_size = backdrop.image.size(0);
+        assert_eq!((hero_size.width.0, hero_size.height.0), (1920, 1080));
+        let blurred = backdrop.blurred.expect("wide backdrop includes blur");
+        let size = blurred.size(0);
+        assert_eq!((size.width.0, size.height.0), (150, 84));
+        let raw = blurred.as_bytes(0).unwrap();
+        let seam = (42 * 150 + 74) * 4;
+        assert!(raw[seam] > 80 && raw[seam + 4] < 180);
+        assert_eq!(raw[3], 255);
+        assert_eq!(raw[(83 * 150 + 149) * 4 + 3], 255);
     }
 }
