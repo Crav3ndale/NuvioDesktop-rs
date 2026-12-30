@@ -52,6 +52,7 @@ uuid = {version = "1", features = ["v4"]}
 raw-window-handle = "0.6"
 smallvec = "1"
 unicode-segmentation = "1"
+icu_properties = "2"
 # Makes pictures smaller (`desktop/art/scale.rs`), several times faster than `image` does.
 fast_image_resize = { version = "6", default-features = false, features = ["std"] }
 # SVG pictures from outside (`desktop/art/vector.rs`); the version GPUI itself uses.
