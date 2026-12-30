@@ -19,7 +19,8 @@ mod text;
 
 pub(super) use actions::{Consent, overlay};
 pub(super) use badges::{
-    color as badge_color, image as badge_image, playing as playing_badges, row as badge_row,
+    BadgeSize, color as badge_color, image_or_name as badge_image, playing as playing_badges,
+    row as badge_row,
 };
 pub(super) use text::label as stream_label;
 
