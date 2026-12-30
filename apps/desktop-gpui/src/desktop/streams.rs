@@ -22,6 +22,12 @@ pub(super) use badges::{
     color as badge_color, image as badge_image, playing as playing_badges, row as badge_row,
 };
 
+#[derive(Default)]
+pub(super) struct Attempt {
+    pub automatic: bool,
+    pub transcode: bool,
+}
+
 pub(super) type Route = status::RouteStamp<MetaDetails, nuvio_storage::Database>;
 
 fn route_stamp(a: &Desktop, meta: &Arc<MetaDetails>, video: &str) -> Option<Route> {

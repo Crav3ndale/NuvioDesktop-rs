@@ -135,6 +135,7 @@ impl Data {
         video: &str,
         season: Option<i32>,
         episode: Option<i32>,
+        force_transcode: bool,
     ) -> Result<Prepared> {
         if let Some(file) = self.local_playback(row) {
             let file = file?;
@@ -179,9 +180,11 @@ impl Data {
             });
         }
         if super::media_servers::Access::recognizes(row) {
-            let server = self.prepare_media_server(row, media, video).await?;
+            let server = self
+                .prepare_media_server(row, media, video, force_transcode)
+                .await?;
             return Ok(Prepared {
-                url: server.url().to_owned(),
+                url: server.lease.url().to_owned(),
                 file: None,
                 headers: vec![],
                 torrent: None,
