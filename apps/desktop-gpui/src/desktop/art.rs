@@ -927,9 +927,12 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> 
     if bytes.len() > 24 * 1024 * 1024 {
         return None;
     }
+    let counts = edge == WIDE_EDGE && !blur;
+    let backdrop = |image: &image::RgbaImage| (counts && cinematic).then(|| blur_backdrop(image));
     if vector::is_svg(&bytes) {
         let image = vector::draw(&bytes, room_of(room))?;
-        let bytes = image.as_raw().len();
+        let blurred = backdrop(&image);
+        let bytes = image.as_raw().len() + blurred.as_ref().map_or(0, |b| b.as_raw().len());
         return Some(Decoded {
             bytes,
             rough: false,
@@ -940,7 +943,7 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> 
             } else {
                 image
             }),
-            blurred: None,
+            blurred: blurred.map(drawable),
             dominant_rgb: None,
         });
     }
@@ -955,7 +958,6 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> 
     }
     let larger = !blur && from.0 > to.0;
     // The color is that of the picture as it came, unless it is larger than it is needed.
-    let counts = edge == WIDE_EDGE && !blur;
     let own = (counts && to.0 >= from.0).then(|| detail_swatch(&original));
     let mut image = if blur {
         original.thumbnail(edge, edge).into_rgba8()
@@ -972,7 +974,7 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> 
         };
         image = image::imageops::blur(&image, strength);
     }
-    let blurred = (counts && cinematic).then(|| blur_backdrop(&image)).flatten();
+    let blurred = backdrop(&image);
     // A page's backdrop and a hidden picture stay still.
     let moving = (edge < WIDE_EDGE && !blur && moving::moves(&file)).then_some(file);
     let bytes = image.as_raw().len()
@@ -991,12 +993,14 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> 
 
 /// Match upstream `sampleArtwork` + `blurBackdropPixels`: downsample to ~12,544 px and run a
 /// 3-pass separable clamped-edge box blur.
-fn blur_backdrop(original: &image::RgbaImage) -> Option<image::RgbaImage> {
+fn blur_backdrop(original: &image::RgbaImage) -> image::RgbaImage {
     let area = f64::from(original.width()) * f64::from(original.height());
     let scale = (12_544.0_f64 / area).sqrt().min(1.0);
     let width = ((f64::from(original.width()) * scale).ceil() as u32).max(1);
     let height = ((f64::from(original.height()) * scale).ceil() as u32).max(1);
-    let mut image = scale::bilinear_rgba(original, (width, height))?;
+    // A missing blur would cause another decode on every redraw.
+    let mut image = scale::bilinear_rgba(original, (width, height))
+        .unwrap_or_else(|| image::imageops::thumbnail(original, width, height));
     let (w, h) = (width as usize, height as usize);
     let radius = (w.min(h) / 12).max(2);
     let count = (radius * 2 + 1) as u32;
@@ -1006,7 +1010,7 @@ fn blur_backdrop(original: &image::RgbaImage) -> Option<image::RgbaImage> {
         box_blur_pass(pixels, &mut scratch, w, h, radius, count, true);
         box_blur_pass(&scratch, pixels, w, h, radius, count, false);
     }
-    Some(image)
+    image
 }
 
 fn box_blur_pass(
