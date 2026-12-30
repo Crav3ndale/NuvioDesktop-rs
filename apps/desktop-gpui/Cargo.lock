@@ -4822,6 +4822,7 @@ dependencies = [
  "nuvio-storage",
  "nuvio-sync",
  "nuvio-trackers",
+ "percent-encoding",
  "raw-window-handle",
  "resvg",
  "rusqlite",
