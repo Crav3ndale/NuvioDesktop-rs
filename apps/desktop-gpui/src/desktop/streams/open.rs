@@ -446,7 +446,10 @@ impl Player {
                         d.tracking().prepare_playback(&s, percent).await;
                     }
                     let tracking = outside.is_none().then(|| d.watch_playback(&s));
-                    let presence_allowed = discord::allowed(&d).unwrap_or(false);
+                    // A local file or private server stream can also have a public catalog ID.
+                    let presence_allowed = prepared.file.is_none()
+                        && prepared.server.is_none()
+                        && discord::allowed(&d).unwrap_or(false);
                     Ok::<_, String>((
                         d,
                         s,
@@ -626,7 +629,8 @@ impl Player {
         let shown = self.output.picture().is_some();
         let p = &self.output.playback;
         if let Some(a) = self.desktop.as_mut() {
-            a.presence.observe(p, shown, closing);
+            a.presence
+                .observe(p, shown, closing || self.output.error.is_some(), services::now());
         }
 
         let unverified_auto = !shown && self.desktop.as_ref().is_some_and(|app| app.auto_stream.is_some());
