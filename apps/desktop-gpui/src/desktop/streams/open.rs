@@ -306,7 +306,14 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         self.clear_auto_stream();
-        self.play_row_internal(m, vid, row, (position, play_when_ready), false, cx)
+        self.play_row_internal(
+            m,
+            vid,
+            row,
+            (position, play_when_ready),
+            streams::Attempt::default(),
+            cx,
+        )
     }
 
     pub(in crate::desktop) fn play_row_internal(
@@ -315,9 +322,10 @@ impl Player {
         vid: String,
         row: StreamItem,
         start: (Option<i64>, bool),
-        automatic: bool,
+        attempt: streams::Attempt,
         cx: &mut Context<Self>,
     ) {
+        let streams::Attempt { automatic, transcode } = attempt;
         let (position, play_when_ready) = start;
         let asked = self.app().stream_page.asked.take();
         // Another source for what already plays here stays here.
@@ -415,6 +423,7 @@ impl Player {
                             &s.video_id,
                             s.season_number,
                             s.episode_number,
+                            transcode,
                         )
                         .await?;
                     let start = position.unwrap_or(resume.position_ms.unwrap_or_default());
@@ -508,7 +517,13 @@ impl Player {
                 if let Some(keys) = keys.filter(|keys| !keys.trim().is_empty()) {
                     config.lavf_options = Some(nuvio_player::mpv_session::clear_key_lavf_options(keys));
                 }
-                let subtitles = d.play_subtitles(&config, Some((&s, &played)));
+                let subtitles = if let Some(server) = &prepared.server {
+                    let mut subtitled = played.clone();
+                    subtitled.external_subtitles = server.lease.subtitles().to_vec();
+                    d.play_subtitles(&config, Some((&s, &subtitled)))
+                } else {
+                    d.play_subtitles(&config, Some((&s, &played)))
+                };
                 let url = played.url.clone().unwrap_or_default();
                 let party = crate::desktop::party::title(&s, Some(&played), &url, &config.header_lines);
                 v.open_config_with_tracks(
@@ -580,7 +595,7 @@ impl Player {
                         usenet: prepared.usenet,
                         usenet_started: false,
                         elsewhere,
-                        _server: prepared.server,
+                        server: prepared.server,
                         writer,
                         sink: tx,
                         tracking,
@@ -608,26 +623,28 @@ impl Player {
             hidden: self.minimised && self.pip.is_none(),
             playback: (*self.output.playback).clone(),
         });
+        let shown = self.output.picture().is_some();
         let p = &self.output.playback;
         if let Some(a) = self.desktop.as_mut() {
-            a.presence.observe(p, self.output.picture().is_some(), closing);
-        }
-        if self.output.picture().is_some()
-            && let Some(active) = self.desktop.as_mut().and_then(|a| a.active.as_mut())
-            && !active.usenet_started
-            && let Some(lease) = &active.usenet
-        {
-            lease.first_frame();
-            active.usenet_started = true;
+            a.presence.observe(p, shown, closing);
         }
 
-        let unverified_auto =
-            self.output.picture().is_none() && self.desktop.as_ref().is_some_and(|app| app.auto_stream.is_some());
+        let unverified_auto = !shown && self.desktop.as_ref().is_some_and(|app| app.auto_stream.is_some());
         if let Some(active) = self.desktop.as_mut().and_then(|a| a.active.as_mut())
             && let Some(look) = look
         {
+            if shown
+                && !active.usenet_started
+                && let Some(lease) = &active.usenet
+            {
+                lease.first_frame();
+                active.usenet_started = true;
+            }
+            if let Some(server) = &mut active.server {
+                server.observe(p, shown, self.output.error.is_some());
+            }
             if let Some(tracking) = &active.tracking {
-                tracking.observe(&look, self.output.picture().is_some(), closing);
+                tracking.observe(&look, shown, closing);
             }
             if !unverified_auto
                 && (closing
@@ -656,6 +673,11 @@ impl Desktop {
         drop(active.sink);
         if let Some(tracking) = active.tracking {
             account_sync::before_exit(tracking.finish().map(|_| ()));
+        }
+        if let Some(server) = active.server {
+            let done = server.finish().map(|_| ()).boxed().shared();
+            account_sync::before_exit(done.clone());
+            self.finishing.push(done);
         }
         self.finishing.push(active.writer.map(|_| ()).boxed().shared());
     }

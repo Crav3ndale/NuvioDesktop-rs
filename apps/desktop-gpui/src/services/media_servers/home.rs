@@ -3,7 +3,7 @@
 use super::*;
 use crate::services::{Catalog, Rail, catalog_settings::Definition, settings::catalog_key};
 use nuvio_core::addons::{AddonBehaviorHints, AddonCatalog, AddonExtraProperty, AddonManifest};
-use nuvio_engines::servers::matcher::catalog_ids;
+use nuvio_engines::servers::{PLEX_ID, matcher::catalog_ids, plex::artwork};
 
 /// No addon has such an address, so it tells a server's catalog from an addon's.
 const SCHEME: &str = "server:";
@@ -65,14 +65,55 @@ fn catalog(server: &ServerConnection, id: &str, name: String, pages: bool) -> Ca
     }
 }
 
-/// A picture on the server itself that needs no sign-in. Any other address could carry one along to
-/// wherever pictures are kept.
+/// A picture on the server itself that needs no sign-in, or an unsigned Plex artwork link whose
+/// `#nuvio-plex=<connection_id>` marker lets `ImageCache` sign the request ephemerally.
 pub(super) fn picture(url: Option<String>, session: &ServerSession) -> Option<String> {
-    url.filter(|url| !url.contains(&session.token) && is_same_server_origin(&session.connection.address, url))
+    url.filter(|url| {
+        if !session.token.is_empty() && url.contains(&session.token) {
+            return false;
+        }
+        if let Some((base, _)) = url.split_once('#') {
+            return session.connection.provider_id == PLEX_ID
+                && artwork::connection_id(url).as_deref() == Some(&session.connection.id)
+                && is_same_server_origin(&session.connection.address, base)
+                && artwork::request_url(url, &session.connection.address).is_some();
+        }
+        is_same_server_origin(&session.connection.address, url)
+    })
+}
+
+/// Resolves an ephemeral signed Plex artwork request when `url` carries `#nuvio-plex=<id>`.
+pub(crate) fn plex_artwork_request(
+    db: &nuvio_storage::Database,
+    profile: i32,
+    url: &str,
+) -> Option<nuvio_net::ImageFetchRequest> {
+    let connection_id = artwork::connection_id(url)?;
+    if !db.provider_credentials_available() {
+        return None;
+    }
+    let server = enabled_servers(db, profile)
+        .find(|server| server.id == connection_id && server.provider_id == PLEX_ID)?;
+    let target = artwork::request_url(url, &server.address)?;
+    let token = db
+        .get_setting(&format!("{PREFIX}credential.{}", server.credential_ref))
+        .ok()
+        .flatten()
+        .filter(|token| !token.trim().is_empty())?;
+    Some(nuvio_net::ImageFetchRequest {
+        url: target.into(),
+        headers: vec![("X-Plex-Token".to_string(), token)],
+    })
 }
 
 /// The addresses pictures may come from, although they are in the home network.
 pub(crate) fn addresses(db: &nuvio_storage::Database, profile: i32) -> Vec<String> {
+    enabled_servers(db, profile)
+        .map(|server| server.address)
+        .collect()
+}
+
+fn enabled_servers(db: &nuvio_storage::Database, profile: i32) -> impl Iterator<Item = ServerConnection> {
     db.get_setting(&format!("{PREFIX}{}", connection_key(profile)))
         .ok()
         .flatten()
@@ -80,8 +121,6 @@ pub(crate) fn addresses(db: &nuvio_storage::Database, profile: i32) -> Vec<Strin
         .unwrap_or_default()
         .into_iter()
         .filter(|server| server.enabled)
-        .map(|server| server.address)
-        .collect()
 }
 
 impl Access {
@@ -401,5 +440,64 @@ mod tests {
         assert!(shown.poster.is_some() && shown.banner.is_none() && shown.logo.is_none());
         assert_eq!(preview(title(&own), &session(true), &[]).unwrap().id, "tmdb:7");
         assert!(preview(title("tt1"), &session(false), &[]).is_none());
+    }
+
+    #[test]
+    fn plex_artwork_markers_pass_picture_filter_and_sign_only_from_protected_store() {
+        let address = "http://127.0.0.1:32400";
+        let plex_conn: ServerConnection = serde_json::from_value(serde_json::json!({
+            "id": "p1",
+            "providerId": PLEX_ID,
+            "name": "Home Plex",
+            "address": address,
+            "remoteServerId": "machine-1",
+            "remoteUserId": "u1",
+            "userName": "viewer",
+            "credentialRef": "plex-key",
+            "libraries": [{"id": "1", "name": "Movies", "kind": "movie"}]
+        }))
+        .unwrap();
+        let plex_session = ServerSession {
+            connection: plex_conn.clone(),
+            token: "plex-secret".into(),
+        };
+        let link = artwork::picture(address, "p1", "/library/metadata/1/thumb/2", 400, 600).unwrap();
+        assert_eq!(
+            picture(Some(link.clone()), &plex_session).as_deref(),
+            Some(link.as_str())
+        );
+        // Arbitrary fragments or foreign connections must still be rejected.
+        assert!(picture(Some(format!("{link}&extra=1")), &plex_session).is_none());
+        assert!(picture(Some(format!("{address}/photo/:/transcode#other")), &plex_session).is_none());
+        assert!(
+            picture(
+                Some("http://127.0.0.1:32400/library/parts/1/file.mkv#nuvio-plex=p1".into()),
+                &plex_session
+            )
+            .is_none()
+        );
+
+        let protection = nuvio_storage::secrets::SecretProtection::required(Some(Arc::new(
+            nuvio_storage::secrets::AesGcmCipher::new(&[0x3b; 32]),
+        )));
+        let db = Arc::new(nuvio_storage::Database::open_in_memory_with_protection(protection).unwrap());
+        let data = Data::new(db.clone(), 5, 5).unwrap();
+        data.seed_servers(&[plex_conn], "plex-secret");
+        let resolved = plex_artwork_request(&db, 5, &link).unwrap();
+        assert!(!resolved.url.contains("plex-secret"));
+        assert!(plex_artwork_request(&db, 5, &format!("{link}&extra=1")).is_none());
+        let foreign = format!("{address}/photo/:/transcode?url=https://other.invalid/img#nuvio-plex=p1");
+        assert!(plex_artwork_request(&db, 5, &foreign).is_none());
+        assert!(
+            resolved
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Plex-Token" && v == "plex-secret")
+        );
+        // Other profiles must not resolve this profile's Plex token.
+        assert!(plex_artwork_request(&db, 6, &link).is_none());
+        // Unsealed/locked stores must not resolve tokens.
+        let locked_db = nuvio_storage::Database::open_in_memory().unwrap();
+        assert!(plex_artwork_request(&locked_db, 5, &link).is_none());
     }
 }

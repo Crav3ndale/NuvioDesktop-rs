@@ -695,6 +695,37 @@ async fn a_refused_file_means_plex_blocks_playing_away_from_home() {
 }
 
 #[tokio::test]
+async fn prepare_playback_fetches_fresh_parts_even_when_provider_is_reused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let updated = std::sync::Arc::new(AtomicBool::new(false));
+    let updated_flag = updated.clone();
+    let server = TestHttp::start(move |request| {
+        if request.path.starts_with("/library/parts/") {
+            (206, "x".into())
+        } else if updated_flag.load(Ordering::Acquire) {
+            (
+                200,
+                movie_item()
+                    .replace("\"id\":5", "\"id\":6")
+                    .replace("/library/parts/5/123/file.mkv", "/library/parts/6/123/file.mkv"),
+            )
+        } else {
+            (200, movie_item().into())
+        }
+    });
+    let plex = provider(&http_client());
+    let session = session(&server.base);
+    ServerProvider::details(&plex, &session, "10").await.unwrap();
+    updated.store(true, Ordering::Release);
+    let error = ServerProvider::prepare_playback(&plex, &session, direct_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure(), ServerFailure::NotFound);
+    assert!(server.requests_for("/library/parts/5/123/file.mkv").is_empty());
+    assert!(server.requests_for("/library/parts/6/123/file.mkv").is_empty());
+}
+
+#[tokio::test]
 async fn fallback_asks_plex_to_convert_and_stops_the_conversion_at_the_end() {
     let server = TestHttp::start(|request| {
         match request.path.as_str() {
@@ -772,6 +803,39 @@ async fn fallback_asks_plex_to_convert_and_stops_the_conversion_at_the_end() {
     assert_eq!(timeline.last().unwrap().query("time"), Some("120000"));
     let stop = server.requests_for("/video/:/transcode/universal/stop").single();
     assert_eq!(stop.query("session"), playback.play_session_id.as_deref());
+}
+
+#[tokio::test]
+async fn failed_final_timeline_still_stops_the_transcode_once() {
+    let server = TestHttp::start(|request| {
+        match request.path.as_str() {
+        "/video/:/transcode/universal/decision" => (
+            200,
+            r#"{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionText":"Video is transcoding"}}"#.into(),
+        ),
+        "/:/timeline" if request.query("state") == Some("stopped") => (500, "".into()),
+        "/:/timeline" | "/video/:/transcode/universal/stop" => (200, "".into()),
+        _ => (200, movie_item().into()),
+    }
+    });
+    let plex = provider(&http_client());
+    let session = session(&server.base);
+    let mut request = direct_request();
+    request.capabilities.allow_direct_play = false;
+    let playback = plex.prepare_playback(&session, request).await.unwrap();
+    let event = ServerPlaybackEvent {
+        event_type: ServerPlaybackEventType::Start,
+        position_ms: 1000,
+        is_paused: false,
+    };
+    plex.report(&session, &playback, event).await.unwrap();
+    let stop = ServerPlaybackEvent {
+        event_type: ServerPlaybackEventType::Stop,
+        ..event
+    };
+    assert!(plex.report(&session, &playback, stop).await.is_err());
+    plex.report(&session, &playback, stop).await.unwrap();
+    assert_eq!(server.requests_for("/video/:/transcode/universal/stop").len(), 1);
 }
 
 #[tokio::test]

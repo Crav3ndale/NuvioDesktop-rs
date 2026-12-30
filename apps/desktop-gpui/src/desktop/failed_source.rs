@@ -54,7 +54,54 @@ impl Player {
         if self.output.error.is_none() || self.output.broken.is_none() {
             return false;
         }
-        a.trouble.looking.is_some() || self.ask_next_release(cx) || self.ask_for_another_link(cx)
+        a.trouble.looking.is_some()
+            || self.ask_server_transcode(cx)
+            || self.ask_next_release(cx)
+            || self.ask_for_another_link(cx)
+    }
+
+    fn ask_server_transcode(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((meta, video, _)) = self.playback_route() else {
+            return false;
+        };
+        let (meta, video) = (meta.clone(), video.to_owned());
+        let at = self.broke_at();
+        let a = self.app();
+        let Some(server) = a.active.as_ref().and_then(|active| active.server.as_ref()) else {
+            return false;
+        };
+        let Some(row) = a
+            .stream_page
+            .playing
+            .clone()
+            .filter(services::media_servers::Access::recognizes)
+        else {
+            return false;
+        };
+        if !server.can_transcode {
+            return false;
+        }
+        if self.put_first(&row) {
+            self.start_auto_stream(None, true, cx);
+        } else {
+            let active = self.app().active.take();
+            self.end_playback(cx);
+            if let Some(active) = active {
+                self.app().let_go(active);
+            }
+            self.play_row_internal(
+                meta,
+                video,
+                row,
+                (at, true),
+                streams::Attempt {
+                    automatic: false,
+                    transcode: true,
+                },
+                cx,
+            );
+        }
+        true
     }
 
     /// The first picture was there, so it goes on from where it was.

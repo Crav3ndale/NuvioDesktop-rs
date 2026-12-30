@@ -71,6 +71,7 @@ struct Runtime {
     tokens: HashMap<String, String>,
     failures: HashMap<String, ServerFailure>,
     providers: HashMap<String, Arc<dyn ServerProvider>>,
+    built_ins: HashMap<(String, String), Arc<dyn ServerProvider>>,
     renewals: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -280,27 +281,41 @@ pub(crate) fn api_http() -> nuvio_net::HttpClient {
         .clone()
 }
 
-fn built_in_provider(api: &ApiState, provider_id: &str) -> Option<Arc<dyn ServerProvider>> {
+fn build_provider(provider_id: &str, device_id: String) -> Option<Arc<dyn ServerProvider>> {
     match provider_id {
         nuvio_engines::servers::JELLYFIN_ID => Some(Arc::new(
-            nuvio_engines::servers::mediabrowser::JellyfinProvider::new(
-                api_http(),
-                media_browser_device_id(api),
-            ),
+            nuvio_engines::servers::mediabrowser::JellyfinProvider::new(api_http(), device_id),
         )),
         nuvio_engines::servers::EMBY_ID => Some(Arc::new(
-            nuvio_engines::servers::mediabrowser::EmbyProvider::new(api_http(), media_browser_device_id(api)),
+            nuvio_engines::servers::mediabrowser::EmbyProvider::new(api_http(), device_id),
         )),
         nuvio_engines::servers::PLEX_ID => Some(Arc::new(nuvio_engines::servers::plex::PlexProvider::new(
             api_http(),
-            device_id(api),
+            device_id,
         ))),
         nuvio_engines::servers::SILO_ID => Some(Arc::new(nuvio_engines::servers::silo::SiloProvider::new(
             api_http(),
-            device_id(api),
+            device_id,
         ))),
         _ => None,
     }
+}
+
+fn built_in_provider(api: &ApiState, provider_id: &str) -> Option<Arc<dyn ServerProvider>> {
+    ensure_loaded(api);
+    let device = match provider_id {
+        nuvio_engines::servers::JELLYFIN_ID | nuvio_engines::servers::EMBY_ID => media_browser_device_id(api),
+        nuvio_engines::servers::PLEX_ID | nuvio_engines::servers::SILO_ID => device_id(api),
+        _ => return None,
+    };
+    let mut guard = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (provider_id.to_owned(), device);
+    if let Some(provider) = guard.built_ins.get(&key) {
+        return Some(provider.clone());
+    }
+    let provider = build_provider(provider_id, key.1.clone())?;
+    guard.built_ins.insert(key, provider.clone());
+    Some(provider)
 }
 
 /// `ServerProviders.forId`: test providers registered in the runtime shadow the built-ins.
@@ -456,7 +471,6 @@ where
 }
 
 /// `ServerRepository.callForPlayback`: keeps using the session the player started with.
-#[allow(dead_code)] // consumed by the playback integration slice
 pub(crate) async fn call_for_playback<T, F, Fut>(
     api: &ApiState,
     started: &ServerSession,
@@ -632,6 +646,7 @@ fn load_profile(api: &ApiState, profile_id: i32) {
         guard.loaded_session = Some(api.session_id());
         guard.sync_state = read_sync_state(api, profile_id);
         guard.failures.clear();
+        guard.built_ins.clear();
         guard.renewals.clear();
     }
     crate::servers_matcher::ServerMatcher::shared().clear();
@@ -656,6 +671,7 @@ pub(crate) fn clear_runtime() {
         guard.sync_state = ServerSyncState::default();
         guard.tokens.clear();
         guard.failures.clear();
+        guard.built_ins.clear();
         guard.renewals.clear();
     }
     crate::servers_matcher::ServerMatcher::shared().clear();

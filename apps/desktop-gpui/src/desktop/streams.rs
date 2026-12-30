@@ -23,6 +23,12 @@ pub(super) use badges::{
 };
 pub(super) use text::label as stream_label;
 
+#[derive(Default)]
+pub(super) struct Attempt {
+    pub automatic: bool,
+    pub transcode: bool,
+}
+
 pub(super) type Route = status::RouteStamp<MetaDetails, nuvio_storage::Database>;
 
 fn route_stamp(a: &Desktop, meta: &Arc<MetaDetails>, video: &str) -> Option<Route> {

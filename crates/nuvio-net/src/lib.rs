@@ -13,7 +13,8 @@ pub mod media_download;
 pub mod target_guard;
 
 pub use image_cache::{
-    CachedImage, DEFAULT_IMAGE_CACHE_BYTES, ImageCache, decode_argb_pixels, dominant_color_of,
+    CachedImage, DEFAULT_IMAGE_CACHE_BYTES, ImageCache, ImageFetchRequest, ImageRequestResolver,
+    decode_argb_pixels, dominant_color_of,
 };
 
 use std::net::{IpAddr, Ipv4Addr};

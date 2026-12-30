@@ -1,5 +1,5 @@
 //! Decoder-facing media gateway. An app-approved provider route and its credentials are private;
-//! only the exact binary media response may pass through one short-lived loopback capability.
+//! the decoder receives only loopback URLs scoped to the playback lease.
 use super::models::{ServerDownload, ServerPlayMethod, ServerPlaybackSession, is_same_server_origin};
 use futures::stream;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
@@ -11,7 +11,14 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use nuvio_core::streams::StreamSubtitle;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     net::TcpListener,
     task::{JoinHandle, JoinSet},
@@ -20,6 +27,7 @@ use tokio::{
 pub struct Lease {
     url: String,
     connection_id: String,
+    subtitles: Vec<StreamSubtitle>,
     task: JoinHandle<()>,
 }
 impl Lease {
@@ -28,6 +36,9 @@ impl Lease {
     }
     pub fn connection_id(&self) -> &str {
         &self.connection_id
+    }
+    pub fn subtitles(&self) -> &[StreamSubtitle] {
+        &self.subtitles
     }
     pub fn revoke(&self) {
         self.task.abort();
@@ -58,28 +69,59 @@ struct CloudIdentity {
     length: u64,
 }
 
+const MAX_HLS_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+// Limit the whole lease, including repeated live playlist updates. Never retire
+// a URL that the decoder may still need for playback or seeking.
+const MAX_HLS_ROUTE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct HlsRoutes {
+    paths: HashMap<(reqwest::Url, &'static str), String>,
+    targets: HashMap<String, reqwest::Url>,
+    bytes: usize,
+}
+
+impl HlsRoutes {
+    fn register(&mut self, url: reqwest::Url, suffix: &'static str) -> Option<&str> {
+        use std::collections::hash_map::Entry;
+        match self.paths.entry((url, suffix)) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                // Charge both URL copies plus the paths and table entries.
+                let url = &entry.key().0;
+                let cost = 2 * url.as_str().len() + 512;
+                if self.bytes + cost > MAX_HLS_ROUTE_BYTES {
+                    return None;
+                }
+                self.bytes += cost;
+                let path = format!("/media/{}{suffix}", uuid::Uuid::new_v4().simple());
+                self.targets.insert(path.clone(), url.clone());
+                Some(entry.insert(path))
+            }
+        }
+    }
+}
+
 struct Route {
-    cloud: Option<CloudFilePolicy>,
-    identity: Option<CloudIdentity>,
     host: String,
     path: String,
     origin: Origin,
+    cloud: Option<CloudFilePolicy>,
+    identity: Option<CloudIdentity>,
+    subtitles: HashMap<String, (reqwest::Url, header::HeaderMap)>,
+    hls: Option<Mutex<HlsRoutes>>,
 }
 
 pub async fn open(base: &str, media: &ServerPlaybackSession) -> io::Result<Lease> {
-    if !matches!(
-        media.play_method,
-        ServerPlayMethod::DirectPlay | ServerPlayMethod::DirectStream
-    ) || !is_same_server_origin(base, &media.url)
-    {
+    if !is_same_server_origin(base, &media.url) {
         return Err(io::Error::other(
             "Only a direct media source on the selected server is supported.",
         ));
     }
     let upstream = reqwest::Url::parse(&media.url).map_err(|_| io::Error::other("Invalid media response"))?;
-    if upstream.path().to_ascii_lowercase().ends_with(".m3u8")
-        || upstream.path().to_ascii_lowercase().ends_with(".mpd")
-    {
+    let path_lower = upstream.path().to_ascii_lowercase();
+    let hls = media.play_method != ServerPlayMethod::DirectPlay;
+    if path_lower.ends_with(".mpd") || (!hls && path_lower.ends_with(".m3u8")) {
         return Err(io::Error::other(
             "Playlist playback is not available for protected media servers.",
         ));
@@ -96,6 +138,7 @@ pub async fn open(base: &str, media: &ServerPlaybackSession) -> io::Result<Lease
         media.target.item.connection_id.clone(),
         false,
         None,
+        Some((base, media)),
     )
     .await
 }
@@ -122,7 +165,7 @@ pub async fn open_original_download(
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     )?;
-    open_route(upstream, headers, connection_id, false, None).await
+    open_route(upstream, headers, connection_id, false, None, None).await
 }
 
 fn server_headers<'a>(
@@ -141,6 +184,12 @@ fn server_headers<'a>(
                 | "x-plex-version"
                 | "x-plex-device"
                 | "x-plex-device-name"
+                | "x-plex-platform"
+                | "x-plex-provides"
+                | "x-plex-session-identifier"
+                | "x-plex-client-profile-extra"
+                | "x-profile-id"
+                | "x-profile-token"
         ) {
             let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| io::Error::other("Invalid media header name"))?;
@@ -172,6 +221,7 @@ pub async fn open_installed_addon(base: &str, media_url: &str) -> io::Result<Lea
         reqwest::header::HeaderMap::new(),
         String::new(),
         true,
+        None,
         None,
     )
     .await
@@ -231,8 +281,28 @@ pub async fn open_cloud_file(
         String::new(),
         true,
         Some(policy),
+        None,
     )
     .await
+}
+
+fn build_relay_client(cloud: Option<&CloudFilePolicy>) -> io::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30));
+    if let Some(policy) = cloud {
+        builder = builder
+            .dns_resolver(policy.target_guard.resolver())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd();
+    }
+    builder
+        .build()
+        .map_err(|_| io::Error::other("Unable to initialize the server media client"))
 }
 
 async fn open_route(
@@ -241,23 +311,9 @@ async fn open_route(
     connection_id: String,
     verify_media: bool,
     cloud: Option<CloudFilePolicy>,
+    playback: Option<(&str, &ServerPlaybackSession)>,
 ) -> io::Result<Lease> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(8))
-        .read_timeout(Duration::from_secs(30));
-    if let Some(policy) = &cloud {
-        builder = builder
-            .dns_resolver(policy.target_guard.resolver())
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd();
-    }
-    let client = builder
-        .build()
-        .map_err(|_| io::Error::other("Unable to initialize the server media client"))?;
+    let client = build_relay_client(cloud.as_ref())?;
     headers.insert(
         reqwest::header::ACCEPT_ENCODING,
         reqwest::header::HeaderValue::from_static("identity"),
@@ -293,53 +349,96 @@ async fn open_route(
     }
     let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let host = socket.local_addr()?.to_string();
-    let path = format!(
+    let mut path = format!(
         "/media/{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let mut sub_routes = HashMap::new();
+    let mut subtitles = Vec::new();
+    let mut hls = None;
+    if let Some((base, media)) = playback {
+        if media.play_method != ServerPlayMethod::DirectPlay {
+            hls = Some(Mutex::default());
+            if upstream.path().to_ascii_lowercase().ends_with(".m3u8") {
+                path.push_str(".m3u8");
+            }
+        }
+        for sub in &media.subtitles {
+            if !is_same_server_origin(base, &sub.url) {
+                continue;
+            }
+            let Ok(url) = reqwest::Url::parse(&sub.url) else {
+                continue;
+            };
+            let mut sub_headers = headers.clone();
+            if let Some(extra) = &sub.headers {
+                let Ok(extra) = server_headers(extra.iter().map(|(k, v)| (k.as_str(), v.as_str()))) else {
+                    continue;
+                };
+                sub_headers.extend(extra);
+            }
+            let sub_path = format!("/media/{}", uuid::Uuid::new_v4().simple());
+            subtitles.push(StreamSubtitle {
+                url: format!("http://{host}{sub_path}"),
+                headers: None,
+                ..sub.clone()
+            });
+            sub_routes.insert(sub_path, (url, sub_headers));
+        }
+    }
     let url = format!("http://{host}{path}");
     let route = Arc::new(Route {
-        cloud,
-        identity,
         host,
         path,
+        cloud,
+        identity,
+        hls,
+        subtitles: sub_routes,
         origin: Origin {
             client,
             url: upstream,
             headers,
         },
     });
-    let task = tokio::spawn(async move {
+    let task = spawn_relay_server(socket, route);
+    Ok(Lease {
+        url,
+        task,
+        subtitles,
+        connection_id,
+    })
+}
+
+fn spawn_relay_server(socket: TcpListener, route: Arc<Route>) -> JoinHandle<()> {
+    tokio::spawn(async move {
         let mut clients = JoinSet::new();
-        let mut recheck = tokio::time::interval(Duration::from_millis(500));
+        let period = Duration::from_millis(500);
+        let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tokio::select! {
                 _ = recheck.tick(), if route.cloud.is_some() => {
-                    if route.cloud.as_ref().is_some_and(|c| !(c.authorize)()) { break; }
+                    if route.cloud.as_ref().is_some_and(|c| !(c.authorize)()) {
+                        break;
+                    }
                 },
-                _=clients.join_next(),if !clients.is_empty()=>{},
-                listener=socket.accept()=>{
-                    let Ok((socket,address))=listener else{break};
-                    if !address.ip().is_loopback() || clients.len()>=4 {continue}
-                    let route=route.clone();
-                    clients.spawn(async move{
-                        let _ = http1::Builder::new().keep_alive(false).max_buf_size(16*1024)
+                _ = clients.join_next(), if !clients.is_empty() => {},
+                listener = socket.accept() => {
+                    let Ok((socket, address)) = listener else { break };
+                    if !address.ip().is_loopback() || clients.len() >= 16 { continue }
+                    let route = route.clone();
+                    clients.spawn(async move {
+                        let _ = http1::Builder::new().keep_alive(false).max_buf_size(16 * 1024)
                             .timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(3))
-                            .serve_connection(TokioIo::new(socket),service_fn(move|request|{
-                                let route=route.clone();
-                                async move{Ok::<_,Infallible>(serve(&route,request).await)}
+                            .serve_connection(TokioIo::new(socket), service_fn(move |request| {
+                                let route = route.clone();
+                                async move { Ok::<_, Infallible>(serve(&route, request).await) }
                             })).await;
                     });
                 }
             }
         }
         // Dropping JoinSet aborts all admitted connections when the lease ends.
-    });
-    Ok(Lease {
-        url,
-        task,
-        connection_id,
     })
 }
 
@@ -616,6 +715,48 @@ fn allows_content(value: &hyper::header::HeaderValue, cloud: bool) -> bool {
         })
 }
 
+fn content_mime(value: Option<&hyper::header::HeaderValue>) -> Option<String> {
+    Some(
+        value?
+            .to_str()
+            .ok()?
+            .split(';')
+            .next()?
+            .trim()
+            .to_ascii_lowercase(),
+    )
+}
+
+fn is_hls_media_content_type(value: Option<&hyper::header::HeaderValue>) -> bool {
+    let Some(mime) = content_mime(value) else {
+        return false;
+    };
+    mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || matches!(
+            mime.as_str(),
+            "application/octet-stream" | "binary/octet-stream" | "application/mp4" | "text/vtt"
+        )
+}
+
+fn is_subtitle_content_type(value: Option<&hyper::header::HeaderValue>) -> bool {
+    let Some(mime) = content_mime(value) else {
+        return true;
+    };
+    matches!(
+        mime.as_str(),
+        "text/plain"
+            | "text/vtt"
+            | "text/srt"
+            | "application/srt"
+            | "application/x-subrip"
+            | "text/x-ssa"
+            | "text/x-ass"
+            | "application/ttml+xml"
+            | "application/octet-stream"
+    )
+}
+
 fn valid_prefix(bytes: &[u8], cloud: bool) -> bool {
     if !cloud {
         return container_prefix(bytes);
@@ -625,50 +766,76 @@ fn valid_prefix(bytes: &[u8], cloud: bool) -> bool {
     bytes.get(4..8) == Some(b"ftyp")
 }
 
-async fn serve(route: &Route, request: Request<Incoming>) -> Response<Body> {
+fn valid_request_envelope(route: &Route, request: &Request<Incoming>) -> bool {
     let head = request.method() == Method::HEAD;
-    let cloud = route.cloud.is_some();
-    if route.cloud.as_ref().is_some_and(|c| !(c.authorize)()) {
-        return empty(StatusCode::NOT_FOUND);
-    }
-    if request.uri().path() != route.path
-        || request.uri().query().is_some()
-        || request.uri().authority().is_some()
-        || request.headers().contains_key(header::ORIGIN)
-        || !request
+    request.uri().query().is_none()
+        && request.uri().authority().is_none()
+        && !request.headers().contains_key(header::ORIGIN)
+        && request
             .headers()
             .get(header::HOST)
             .is_some_and(|value| value.as_bytes() == route.host.as_bytes())
-        || !(head || request.method() == Method::GET)
-    {
+        && (head || request.method() == Method::GET)
+}
+
+fn sniff_prefix(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .trim_ascii_start()
+}
+
+async fn serve(route: &Route, request: Request<Incoming>) -> Response<Body> {
+    if !valid_request_envelope(route, &request) {
         return empty(StatusCode::NOT_FOUND);
     }
+    if route.cloud.as_ref().is_some_and(|c| !(c.authorize)()) {
+        return empty(StatusCode::NOT_FOUND);
+    }
+
+    let path = request.uri().path();
+    let origin = &route.origin;
+    let subtitle = route.subtitles.get(path);
+    let (url, headers) = if let Some((url, headers)) = subtitle {
+        (url.clone(), headers)
+    } else if path == route.path {
+        (origin.url.clone(), &origin.headers)
+    } else if let Some(hls) = &route.hls {
+        let routes = hls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(url) = routes.targets.get(path) else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        (url.clone(), &origin.headers)
+    } else {
+        return empty(StatusCode::NOT_FOUND);
+    };
+
+    let head = request.method() == Method::HEAD;
+    let playlist = path.ends_with(".m3u8");
     let range = match request.headers().get(header::RANGE) {
-        Some(value) => match single_range(value) {
+        Some(value) if !playlist => match single_range(value) {
             Some(range) => Some(range),
             None => return empty(StatusCode::RANGE_NOT_SATISFIABLE),
         },
-        None => None,
+        _ => None,
     };
-    let mut request = route
-        .origin
+    // A rewritten playlist has its own length and cannot use upstream byte ranges.
+    let method = if head && !playlist {
+        Method::HEAD
+    } else {
+        Method::GET
+    };
+    let mut upstream_req = origin
         .client
-        .request(
-            if head {
-                reqwest::Method::HEAD
-            } else {
-                reqwest::Method::GET
-            },
-            route.origin.url.clone(),
-        )
-        .headers(route.origin.headers.clone());
+        .request(method, url.clone())
+        .headers(headers.clone());
     if let Some((value, _)) = range {
-        request = request.header(reqwest::header::RANGE, value);
+        upstream_req = upstream_req.header(header::RANGE, value);
     }
     if let Some(identity) = &route.identity {
-        request = request.header(header::IF_MATCH, &identity.etag);
+        upstream_req = upstream_req.header(header::IF_MATCH, &identity.etag);
     }
-    let Ok(mut response) = request.send().await else {
+    let Ok(mut response) = upstream_req.send().await else {
         return empty(StatusCode::BAD_GATEWAY);
     };
     let status = response.status();
@@ -676,52 +843,245 @@ async fn serve(route: &Route, request: Request<Incoming>) -> Response<Body> {
         return empty(status);
     }
     if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
-        || route.identity.as_ref().is_some_and(|identity| {
-            !cloud_representation_matches(identity, range, status, response.headers())
-        })
-        || response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_none_or(|value| !allows_content(value, cloud))
+        || route
+            .identity
+            .as_ref()
+            .is_some_and(|id| !cloud_representation_matches(id, range, status, response.headers()))
     {
         return empty(StatusCode::BAD_GATEWAY);
     }
     if route.cloud.as_ref().is_some_and(|c| !(c.authorize)()) {
         return empty(StatusCode::NOT_FOUND);
     }
-    let mut out = Response::builder().status(status);
+    let out = copy_media_headers(Response::builder().status(status), response.headers());
+    let mut prefix = Vec::new();
+    if !head && !playlist {
+        while prefix.len() < 16 || sniff_prefix(&prefix).len() < 10 {
+            if prefix.len() >= 1024 {
+                return empty(StatusCode::BAD_GATEWAY);
+            }
+            match response.chunk().await {
+                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(_) => return empty(StatusCode::BAD_GATEWAY),
+            }
+        }
+    }
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let sniff = sniff_prefix(&prefix);
+    let manifest = sniff
+        .get(..7)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"#EXTM3U"))
+        || matches!(
+            content_mime(content_type).as_deref(),
+            Some(
+                "application/vnd.apple.mpegurl"
+                    | "application/x-mpegurl"
+                    | "audio/mpegurl"
+                    | "audio/x-mpegurl"
+            )
+        );
+    let zero = status == StatusCode::OK || range.is_none_or(|(_, zero)| zero);
+    if playlist || manifest {
+        if subtitle.is_some() || route.hls.is_none() || !zero {
+            return empty(StatusCode::BAD_GATEWAY);
+        }
+        return serve_hls_playlist(route, &url, response, prefix, head).await;
+    }
+
+    let allowed = if subtitle.is_some() {
+        let start = sniff[..sniff.len().min(10)].to_ascii_lowercase();
+        is_subtitle_content_type(content_type)
+            && !start.starts_with(b"<!doctype")
+            && !start.starts_with(b"<html")
+    } else if route.hls.is_some() {
+        is_hls_media_content_type(content_type)
+            && (head || !zero || path != route.path || container_prefix(&prefix))
+    } else {
+        let cloud = route.cloud.is_some();
+        content_type.is_some_and(|value| allows_content(value, cloud))
+            && (head || !zero || (prefix.len() >= 12 && valid_prefix(&prefix, cloud)))
+    };
+    if !allowed {
+        return empty(StatusCode::BAD_GATEWAY);
+    }
+    if head {
+        return empty_with_headers(out);
+    }
+    stream_response(out, prefix, response)
+}
+
+async fn serve_hls_playlist(
+    route: &Route,
+    url: &reqwest::Url,
+    mut response: reqwest::Response,
+    mut bytes: Vec<u8>,
+    head: bool,
+) -> Response<Body> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_HLS_PLAYLIST_BYTES as u64)
+    {
+        return empty(StatusCode::BAD_GATEWAY);
+    }
+    loop {
+        if bytes.len() > MAX_HLS_PLAYLIST_BYTES {
+            return empty(StatusCode::BAD_GATEWAY);
+        }
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) => return empty(StatusCode::BAD_GATEWAY),
+        }
+    }
+    let Ok(body) = std::str::from_utf8(&bytes) else {
+        return empty(StatusCode::BAD_GATEWAY);
+    };
+    let Some(hls) = &route.hls else {
+        return empty(StatusCode::BAD_GATEWAY);
+    };
+    let mut routes = hls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(rewritten) = rewrite_playlist(body, url, &route.host, &mut routes) else {
+        return empty(StatusCode::BAD_GATEWAY);
+    };
+    let builder = Response::builder()
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::CONTENT_LENGTH, rewritten.len());
+    if head {
+        return empty_with_headers(builder);
+    }
+    let body = http_body_util::Full::new(Bytes::from(rewritten)).map_err(|never| match never {});
+    builder.body(body.boxed_unsync()).expect("static response")
+}
+
+// FFmpeg checks the local path suffix against the demuxer. Never copy a
+// provider's filename or query into that path.
+fn media_suffix(url: &reqwest::Url, fallback: &'static str) -> &'static str {
+    let path = url.path().to_ascii_lowercase();
+    [
+        ".m3u8", ".ts", ".m4s", ".mp4", ".aac", ".ac3", ".eac3", ".mp3", ".vtt", ".webvtt", ".m4a", ".m4v",
+    ]
+    .into_iter()
+    .find(|suffix| path.ends_with(suffix))
+    .unwrap_or(fallback)
+}
+
+fn rewrite_playlist(
+    body: &str,
+    current: &reqwest::Url,
+    host: &str,
+    routes: &mut HlsRoutes,
+) -> Option<String> {
+    let body = body.trim_start_matches('\u{feff}').trim_start();
+    if body.lines().next()?.trim_end() != "#EXTM3U" {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut local = |raw: &str, fallback| {
+        let url = current.join(raw.trim()).ok()?;
+        if raw.trim().is_empty()
+            || url.scheme() != current.scheme()
+            || url.origin() != current.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let suffix = if fallback == ".m3u8" {
+            fallback
+        } else {
+            media_suffix(&url, fallback)
+        };
+        let path = routes.register(url, suffix)?;
+        Some(format!("http://{host}{path}"))
+    };
+    static URI: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bURI\s*=\s*").expect("URI attribute"));
+    let mut variant = false;
+    let mut segment = ".ts";
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if !line.starts_with('#') {
+            out.push_str(&local(line, if variant { ".m3u8" } else { segment })?);
+            variant = false;
+        } else if line.starts_with("#EXT") {
+            let tag = line.split(':').next()?;
+            let suffix = match tag {
+                "#EXT-X-STREAM-INF" => {
+                    variant = true;
+                    ".m3u8"
+                }
+                "#EXT-X-MEDIA" | "#EXT-X-I-FRAME-STREAM-INF" | "#EXT-X-RENDITION-REPORT" => ".m3u8",
+                "#EXT-X-MAP" => {
+                    segment = ".m4s";
+                    ".mp4"
+                }
+                "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" => ".key",
+                _ => segment,
+            };
+            let mut rest = line;
+            while let Some(attr) = URI.find(rest) {
+                let before = &rest[..attr.start()];
+                let value = &rest[attr.end()..];
+                let (raw, after) = value.strip_prefix('"')?.split_once('"')?;
+                if before.contains("://") {
+                    return None;
+                }
+                out.push_str(before);
+                out.push_str("URI=\"");
+                out.push_str(&local(raw, suffix)?);
+                out.push('"');
+                rest = after;
+            }
+            if rest.contains("://") {
+                return None;
+            }
+            out.push_str(rest);
+        } else {
+            continue;
+        }
+        out.push('\n');
+        if out.len() > MAX_HLS_PLAYLIST_BYTES * 4 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn copy_media_headers(
+    mut builder: hyper::http::response::Builder,
+    headers: &reqwest::header::HeaderMap,
+) -> hyper::http::response::Builder {
     for name in [
         header::CONTENT_TYPE,
         header::CONTENT_RANGE,
         header::CONTENT_LENGTH,
         header::ACCEPT_RANGES,
     ] {
-        if let Some(value) = response.headers().get(&name) {
-            out = out.header(name, value.clone());
+        if let Some(value) = headers.get(&name) {
+            builder = builder.header(name, value.clone());
         }
     }
-    if head {
-        return out
-            .body(
-                Empty::<Bytes>::new()
-                    .map_err(|never| match never {})
-                    .boxed_unsync(),
-            )
-            .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY));
-    }
-    let mut prefix = Vec::new();
-    while prefix.len() < 12 {
-        match response.chunk().await {
-            Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
-            _ => return empty(StatusCode::BAD_GATEWAY),
-        }
-    }
-    if (status == StatusCode::OK || range.is_none_or(|(_, starts_at_zero)| starts_at_zero))
-        && !valid_prefix(&prefix, cloud)
-    {
-        return empty(StatusCode::BAD_GATEWAY);
-    }
-    let first = stream::once(async move { Ok::<_, io::Error>(Frame::data(Bytes::from(prefix))) });
+    builder
+}
+
+fn empty_with_headers(builder: hyper::http::response::Builder) -> Response<Body> {
+    builder
+        .body(
+            Empty::<Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
+}
+
+fn stream_response(
+    builder: hyper::http::response::Builder,
+    prefix: Vec<u8>,
+    response: reqwest::Response,
+) -> Response<Body> {
+    let first =
+        stream::iter((!prefix.is_empty()).then(|| Ok::<_, io::Error>(Frame::data(Bytes::from(prefix)))));
     let rest = stream::unfold(Some(response), |response| async move {
         let mut response = response?;
         match response.chunk().await {
@@ -730,7 +1090,8 @@ async fn serve(route: &Route, request: Request<Incoming>) -> Response<Body> {
             Err(_) => Some((Err(io::Error::other("Media response ended unexpectedly")), None)),
         }
     });
-    out.body(StreamBody::new(futures::StreamExt::chain(first, rest)).boxed_unsync())
+    builder
+        .body(StreamBody::new(futures::StreamExt::chain(first, rest)).boxed_unsync())
         .unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY))
 }
 
@@ -878,5 +1239,302 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn long_playlists_keep_every_route_and_reuse_them_on_refresh() {
+        use std::fmt::Write;
+        let base = reqwest::Url::parse("https://server.invalid/index").unwrap();
+        let mut routes = HlsRoutes::default();
+        let mut body = String::from("#EXTM3U\n");
+        for i in 0..5000 {
+            writeln!(body, "#EXTINF:4,\nchunk/{i}?token=private").unwrap();
+        }
+        let result = rewrite_playlist(&body, &base, "localhost", &mut routes).unwrap();
+        assert_eq!(
+            rewrite_playlist(&body, &base, "localhost", &mut routes).unwrap(),
+            result
+        );
+        assert_eq!(routes.targets.len(), 5000);
+        for (i, path) in result
+            .lines()
+            .filter_map(|line| line.strip_prefix("http://localhost"))
+            .enumerate()
+        {
+            assert!(path.ends_with(".ts") && !path.contains("private"));
+            assert_eq!(routes.targets[path].path(), format!("/chunk/{i}"));
+        }
+    }
+
+    #[test]
+    fn playlist_attributes_and_extensionless_fragments_stay_local() {
+        let base = reqwest::Url::parse("https://server.invalid/index").unwrap();
+        let mut routes = HlsRoutes::default();
+        let body = "#EXTM3U\n#EXT-X-MAP:URI=\"init?token=x\"\n#EXT-X-KEY:METHOD=AES-128,uri=\"key\"\n#EXTINF:3,\nchunk\n";
+        let result = rewrite_playlist(body, &base, "localhost", &mut routes).unwrap();
+        assert!(result.contains(".mp4\"") && result.contains(".key\"") && result.ends_with(".m4s\n"));
+        assert!(!result.contains("token"));
+        for bad in [
+            "URI=\"//evil.invalid/key\"",
+            "uri = \"https://evil.invalid/key\"",
+            "URI=https://server.invalid/raw",
+            "URI=\"http://user@server.invalid/key\"",
+            "URI=\"file:///key\"",
+        ] {
+            let body = format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,{bad}\n");
+            assert!(rewrite_playlist(&body, &base, "localhost", &mut routes).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_rechecks_wait_between_ticks_and_revoke_the_listener() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = socket.local_addr().unwrap().to_string();
+        let start = tokio::time::Instant::now();
+        let route = Route {
+            host: host.clone(),
+            path: "/media/test".into(),
+            origin: Origin {
+                client: build_relay_client(None).unwrap(),
+                url: "https://server.invalid/video.mp4".parse().unwrap(),
+                headers: header::HeaderMap::new(),
+            },
+            cloud: Some(CloudFilePolicy {
+                target_guard: nuvio_net::target_guard::LocalTargetGuard::new(),
+                authorize: Arc::new(|| false),
+                expected_size: None,
+            }),
+            identity: None,
+            subtitles: HashMap::new(),
+            hls: None,
+        };
+        let task = spawn_relay_server(socket, Arc::new(route));
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(490));
+        assert!(tokio::net::TcpStream::connect(&host).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hls_transcode_relay_rewrites_playlists_isolates_headers_and_relays_subtitles() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = requests.clone();
+        let worker = std::thread::spawn(move || {
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(4));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 {
+                    continue;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/");
+                let mut has_token = false;
+                let mut has_profile = false;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or_default() == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("x-plex-token: secret-plex-token") {
+                        has_token = true;
+                    }
+                    if lower.starts_with("x-plex-client-profile-extra:") {
+                        has_profile = true;
+                    }
+                }
+                recorded.lock().unwrap().push(target.to_owned());
+                if !has_token {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let (ct, body): (&str, &[u8]) = match target {
+                    "/video/:/transcode/universal/start?session=abc" => {
+                        assert!(has_profile);
+                        (
+                            "application/octet-stream",
+                            b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Eng\",URI=\"audio/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nvideo/1080.m3u8?q=1\n",
+                        )
+                    }
+                    "/video/:/transcode/universal/video/1080.m3u8?q=1" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/keys/k1.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n#EXTINF:4.0,\nsecond\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/video/:/transcode/universal/audio/index.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXTINF:4.0,\na0.aac\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/video/:/transcode/universal/video/second" => (
+                        "audio/x-mpegurl", b"#EXTM3U\n#EXTINF:1,\nsecret.ts?token=hidden\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/keys/k1.bin" => ("application/octet-stream", b"0123456789abcdef"),
+                    "/video/:/transcode/universal/video/init.mp4" => ("video/mp4", b"\x00\x00\x00\x18ftypmp42"),
+                    "/video/:/transcode/universal/video/seg0.m4s" => ("video/mp4", b"\x00\x00\x00\x18stypmsdh"),
+                    "/video/:/transcode/universal/audio/a0.aac" => ("audio/aac", b"\xff\xf1\x50\x80\x00\x1f\xfc"),
+                    "/library/streams/55" => ("text/plain", b"1\n00:00:01,000 --> 00:00:02,000\nHello\n"),
+                    _ => ("text/html", b"<html>404</html>"),
+                };
+                let status = if ct == "text/html" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-Plex-Token".into(), "secret-plex-token".into());
+        headers.insert(
+            "X-Plex-Client-Profile-Extra".into(),
+            "add-transcode-target(...)".into(),
+        );
+        let media = ServerPlaybackSession {
+            target: ServerPlaybackTarget {
+                item: ServerItemRef {
+                    connection_id: "c1".into(),
+                    item_id: "10".into(),
+                },
+                media_source_id: Some("5".into()),
+            },
+            media_source_id: "5".into(),
+            url: format!("{base}/video/:/transcode/universal/start?session=abc"),
+            headers,
+            subtitles: vec![StreamSubtitle {
+                url: format!("{base}/library/streams/55"),
+                language: "en".into(),
+                name: Some("English".into()),
+                headers: None,
+            }],
+            play_session_id: Some("abc".into()),
+            play_method: ServerPlayMethod::Transcode,
+            audio_tracks: vec![],
+            burn_in_subtitles: vec![],
+            transcode_reasons: vec!["Video is transcoding".into()],
+        };
+
+        let lease = open(&base, &media).await.unwrap();
+        assert!(!lease.url().contains("secret-plex-token"));
+        assert!(!lease.url().contains("start.m3u8"));
+        assert_eq!(lease.subtitles().len(), 1);
+        assert!(lease.subtitles()[0].headers.is_none());
+        assert!(!lease.subtitles()[0].url.contains("/library/streams/55"));
+
+        let client = reqwest::Client::new();
+        let master = client
+            .get(lease.url())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(master.starts_with("#EXTM3U"));
+        assert!(!master.contains("video/1080.m3u8"));
+        assert!(!master.contains("audio/index.m3u8"));
+        let variant_url = master.lines().find(|l| l.starts_with("http://")).unwrap();
+        let variant = client
+            .get(variant_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!variant.contains("/keys/k1.bin"));
+        assert!(!variant.contains("seg0.m4s"));
+
+        let seg_url = variant.lines().find(|l| l.starts_with("http://")).unwrap();
+        assert!(seg_url.ends_with(".m4s"));
+        let second = variant
+            .lines()
+            .filter(|l| l.starts_with("http://"))
+            .nth(1)
+            .unwrap();
+        let nested = client.get(second).send().await.unwrap().text().await.unwrap();
+        assert!(nested.starts_with("#EXTM3U") && !nested.contains("secret") && !nested.contains("hidden"));
+        let seg = client.get(seg_url).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(seg.as_ref(), b"\x00\x00\x00\x18stypmsdh");
+
+        let sub = client
+            .get(&lease.subtitles()[0].url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(sub.contains("Hello"));
+
+        drop(lease);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_relay_rejects_cross_origin_playlist_references() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let body = b"#EXTM3U\n#EXTINF:4.0,\nhttps://evil.invalid/leak.ts\n";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        });
+        let media = ServerPlaybackSession {
+            target: ServerPlaybackTarget {
+                item: ServerItemRef {
+                    connection_id: "c1".into(),
+                    item_id: "10".into(),
+                },
+                media_source_id: Some("5".into()),
+            },
+            media_source_id: "5".into(),
+            url: format!("{base}/master.m3u8"),
+            headers: Default::default(),
+            subtitles: vec![],
+            play_session_id: None,
+            play_method: ServerPlayMethod::Transcode,
+            audio_tracks: vec![],
+            burn_in_subtitles: vec![],
+            transcode_reasons: vec![],
+        };
+        let lease = open(&base, &media).await.unwrap();
+        let status = reqwest::Client::new()
+            .get(lease.url())
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        worker.join().unwrap();
     }
 }
