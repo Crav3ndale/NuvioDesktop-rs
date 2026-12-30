@@ -273,6 +273,8 @@ pub struct MediaStream {
     #[serde(default)]
     pub is_external: bool,
     #[serde(default)]
+    pub is_text_subtitle_stream: Option<bool>,
+    #[serde(default)]
     pub delivery_method: Option<String>,
     #[serde(default)]
     pub delivery_url: Option<String>,
@@ -1461,9 +1463,29 @@ impl<const EMBY: bool> MediaBrowserProvider<EMBY> {
             .collect())
     }
 
-    fn subtitle_url(&self, session: &ServerSession, stream: &MediaStream) -> Option<String> {
-        let delivery = stream.delivery_url.as_deref()?.trim();
-        let resolved = if delivery.is_empty() || delivery.starts_with("//") {
+    fn subtitle_url(
+        &self,
+        session: &ServerSession,
+        item_id: &str,
+        source_id: &str,
+        stream: &MediaStream,
+    ) -> Option<String> {
+        let delivery = stream.delivery_url.as_deref().unwrap_or_default().trim();
+        let resolved = if delivery.is_empty() {
+            // Emby can list sidecars without a DeliveryUrl. Its subtitle API uses the
+            // selected source's stream index, never the file path on the server.
+            if !EMBY || !stream.is_text_subtitle() || source_id.trim().is_empty() || item_id.trim().is_empty()
+            {
+                return None;
+            }
+            let index = stream.index.filter(|&index| index >= 0)?;
+            let path = format!(
+                "/Videos/{}/{}/Subtitles/{index}/Stream.srt",
+                path_segment(item_id),
+                path_segment(source_id)
+            );
+            self.resolve(session, &path)
+        } else if delivery.starts_with("//") {
             return None;
         } else if url::Url::parse(delivery).is_ok() {
             delivery.to_owned()
@@ -1531,7 +1553,7 @@ impl<const EMBY: bool> MediaBrowserProvider<EMBY> {
             .filter(|stream| stream.is_external_subtitle())
             .filter_map(|stream| {
                 Some(StreamSubtitle {
-                    url: self.subtitle_url(session, stream)?,
+                    url: self.subtitle_url(session, item_id, &source.id, stream)?,
                     language: stream.language.clone().unwrap_or_else(|| "und".into()),
                     name: stream.display_title.clone(),
                     headers: None,
@@ -1604,6 +1626,16 @@ fn burn_in_subtitles(source: &MediaSource, url: &str) -> Vec<ServerTrack> {
 }
 
 impl MediaStream {
+    fn is_text_subtitle(&self) -> bool {
+        self.is_text_subtitle_stream.unwrap_or_else(|| {
+            self.codec.as_deref().is_some_and(|codec| {
+                TEXT_SUBTITLES
+                    .iter()
+                    .any(|format| format.eq_ignore_ascii_case(codec.trim()))
+            })
+        })
+    }
+
     fn is_external_subtitle(&self) -> bool {
         let method = self.delivery_method.as_deref().unwrap_or_default();
         self.kind
