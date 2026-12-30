@@ -185,7 +185,6 @@ impl Artwork {
         self.there(&(url.to_owned(), edge, true))
     }
 
-    #[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
     pub(super) fn has_cinematic_backdrop(&self, url: &str) -> bool {
         self.0
             .borrow()
