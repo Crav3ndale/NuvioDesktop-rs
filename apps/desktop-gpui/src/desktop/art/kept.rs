@@ -83,6 +83,7 @@ pub(super) struct State {
     /// Continue Watching, in pixels of the screen.
     pub(super) window: u32,
     pub(super) cards: [u32; 2],
+    pub(super) cinematic: bool,
     pub(super) players: Vec<(Key, moving::Player)>,
     /// When the next frame of one of them is due.
     pub(super) alarm: Option<Instant>,

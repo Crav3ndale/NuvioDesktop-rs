@@ -131,12 +131,13 @@ impl Artwork {
 
     /// A frame begins, which draws all that is on screen again. `cards` are the longest sides of a
     /// poster and of a card of Continue Watching.
-    pub(super) fn begin(&self, cards: [f32; 2], window: &Window) {
+    pub(super) fn begin(&self, cards: [f32; 2], cinematic: bool, window: &Window) {
         let scale = window.scale_factor();
         let mut state = self.0.borrow_mut();
         state.frame += 1;
         state.window = (f32::from(window.viewport_size().width) * scale).round() as u32;
         state.cards = cards.map(|side| (side * scale).round() as u32);
+        state.cinematic = cinematic;
     }
     /// Asks again for what failed and has something else in its place, which nothing else does. What the
     /// pages before left goes if it is too much.
@@ -184,6 +185,7 @@ impl Artwork {
         self.there(&(url.to_owned(), edge, true))
     }
 
+    #[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
     pub(super) fn has_cinematic_backdrop(&self, url: &str) -> bool {
         self.0
             .borrow()
@@ -354,13 +356,15 @@ impl Artwork {
         let state = &mut *guard;
         let used = Used(state.frame, need != Need::Ahead);
         let room = if key.2 { key.1 } else { state.room(key.1, side) };
+        let need_blur = state.cinematic && key.1 == WIDE_EDGE && !key.2;
         let mut still = None;
         if let Some(entry) = state.ready.get_mut(&key) {
             entry.used = entry.used.max(used);
             let due = entry.again.is_none_or(|(again, _)| again <= Instant::now());
             // The window is wider than it was, or on a finer screen.
             let small = entry.rough || !key.2 && entry.room.is_some_and(|had| had < room);
-            if !due || entry.image.is_some() && !small {
+            let missing_blur = need_blur && entry.blurred.is_none();
+            if !due || entry.image.is_some() && !small && !missing_blur {
                 return entry.image.clone();
             }
             still = entry.image.clone();
@@ -375,7 +379,14 @@ impl Artwork {
             return still;
         }
         let weak = Rc::downgrade(&self.0);
-        let job = rt().spawn(made(cache.clone(), key.clone(), room, first, still.is_some()));
+        let job = rt().spawn(made(
+            cache.clone(),
+            key.clone(),
+            room,
+            first,
+            still.is_some(),
+            need_blur,
+        ));
         cx.spawn(async move |cx| {
             let made = job.await.ok().flatten();
             let Some(cache) = weak.upgrade() else { return };
@@ -777,7 +788,14 @@ enum Need {
 ///
 /// A backdrop comes from TMDB in 1280 x 720 or as it is (`originalTmdbImageUrl`), which is ten times the
 /// file. Until that is there the small one shows, unless one is there already.
-async fn made(cache: ImageCache, key: Key, room: u32, first: bool, known: bool) -> Option<Decoded> {
+async fn made(
+    cache: ImageCache,
+    key: Key,
+    room: u32,
+    first: bool,
+    known: bool,
+    cinematic: bool,
+) -> Option<Decoded> {
     let (address, edge, blur) = key;
     let whole = original_tmdb_image_url(&address);
     let has_whole = whole != address && cache.has(&whole);
@@ -796,7 +814,7 @@ async fn made(cache: ImageCache, key: Key, room: u32, first: bool, known: bool) 
     let turns = if first { &FIRST } else { &*DECODERS };
     let turn = turns.acquire().await.ok()?;
     let (stored, bytes) = (file.from_cache, file.bytes);
-    let decoded = tokio::task::spawn_blocking(move || decode(bytes, edge, room, blur));
+    let decoded = tokio::task::spawn_blocking(move || decode(bytes, edge, room, blur, cinematic));
     let decoded = decoded.await.ok().flatten();
     drop(turn);
     if decoded.is_none() && stored {
@@ -905,7 +923,7 @@ fn upright(file: &Arc<[u8]>) -> Option<image::DynamicImage> {
     Some(picture)
 }
 /// `edge` is what the picture is for, and `room` how large it may be.
-fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool) -> Option<Decoded> {
+fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool, cinematic: bool) -> Option<Decoded> {
     if bytes.len() > 24 * 1024 * 1024 {
         return None;
     }
@@ -954,7 +972,7 @@ fn decode(bytes: Vec<u8>, edge: u32, room: u32, blur: bool) -> Option<Decoded> {
         };
         image = image::imageops::blur(&image, strength);
     }
-    let blurred = counts.then(|| blur_backdrop(&image)).flatten();
+    let blurred = (counts && cinematic).then(|| blur_backdrop(&image)).flatten();
     // A page's backdrop and a hidden picture stay still.
     let moving = (edge < WIDE_EDGE && !blur && moving::moves(&file)).then_some(file);
     let bytes = image.as_raw().len()
@@ -1120,8 +1138,8 @@ mod tests {
         });
         let mut bytes = Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-        let original = decode(bytes.get_ref().clone(), 64, 64, false).unwrap();
-        let obscured = decode(bytes.into_inner(), 64, 64, true).unwrap();
+        let original = decode(bytes.get_ref().clone(), 64, 64, false, false).unwrap();
+        let obscured = decode(bytes.into_inner(), 64, 64, true, false).unwrap();
         let index = (12 * 64 + 31) * 4;
         assert_eq!(original.image.as_bytes(0).unwrap()[index], 0);
         let obscured = obscured.image.as_bytes(0).unwrap();
@@ -1136,7 +1154,13 @@ mod tests {
         });
         let mut bytes = Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-        let backdrop = decode(bytes.into_inner(), WIDE_EDGE, WIDE_EDGE, false).unwrap();
+        assert!(
+            decode(bytes.get_ref().clone(), WIDE_EDGE, WIDE_EDGE, false, false)
+                .unwrap()
+                .blurred
+                .is_none()
+        );
+        let backdrop = decode(bytes.into_inner(), WIDE_EDGE, WIDE_EDGE, false, true).unwrap();
         let hero_size = backdrop.image.size(0);
         assert_eq!((hero_size.width.0, hero_size.height.0), (1920, 1080));
         let blurred = backdrop.blurred.expect("wide backdrop includes blur");
