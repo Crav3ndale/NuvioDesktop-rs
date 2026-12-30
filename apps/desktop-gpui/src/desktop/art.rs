@@ -783,6 +783,22 @@ enum Need {
     /// It is not on screen yet.
     Ahead,
 }
+
+/// Badge packs can carry the picture itself. Keep it out of the HTTP cache and use the same
+/// bounded raster and SVG decoders as downloaded images.
+fn inline_image(address: &str) -> Option<Vec<u8>> {
+    // Bound the encoded input before allocating the body.
+    if address.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let data = data_url::DataUrl::process(address).ok()?;
+    if data.mime_type().type_ != "image" {
+        return None;
+    }
+    let (bytes, _) = data.decode_to_vec().ok()?;
+    Some(bytes)
+}
+
 /// Gets the picture and makes it, as large as `room` and not larger than it came.
 ///
 /// A backdrop comes from TMDB in 1280 x 720 or as it is (`originalTmdbImageUrl`), which is ten times the
@@ -796,6 +812,15 @@ async fn made(
     cinematic: bool,
 ) -> Option<Decoded> {
     let (address, edge, blur) = key;
+    let turns = if first { &FIRST } else { &*DECODERS };
+    if address.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+        let _turn = turns.acquire().await.ok()?;
+        return tokio::task::spawn_blocking(move || {
+            decode(inline_image(&address)?, edge, room, blur, cinematic)
+        })
+        .await
+        .ok()?;
+    }
     let whole = original_tmdb_image_url(&address);
     let has_whole = whole != address && cache.has(&whole);
     let wide = edge == WIDE_EDGE && whole != address;
@@ -810,7 +835,6 @@ async fn made(
         address
     };
     let file = cache.get(&from).await.ok()?;
-    let turns = if first { &FIRST } else { &*DECODERS };
     let turn = turns.acquire().await.ok()?;
     let (stored, bytes) = (file.from_cache, file.bytes);
     let decoded = tokio::task::spawn_blocking(move || decode(bytes, edge, room, blur, cinematic));
@@ -1051,6 +1075,43 @@ fn box_blur_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inline_badge_artwork_decodes_without_an_http_request_or_disk_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = nuvio_net::HttpClient::new(Default::default()).unwrap();
+        let cache = ImageCache::open(client, dir.path(), 1024).unwrap();
+        let svg = concat!(
+            "data:image/svg+xml;charset=utf-8,",
+            "%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='10'%3E",
+            "%3Crect width='40' height='10' fill='%23ff0000'/%3E%3C/svg%3E"
+        );
+        let badge = made(cache.clone(), (svg.into(), 192, false), 192, false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(badge.image.size(0), size(DevicePixels(192), DevicePixels(48)));
+        assert_eq!(&badge.image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+
+        let png = concat!(
+            "data:image/png;base64,",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        );
+        let badge = made(cache, (png.into(), 192, false), 192, false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(badge.image.size(0), size(DevicePixels(192), DevicePixels(192)));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn inline_badge_images_reject_invalid_inputs() {
+        assert!(inline_image("data:image/png;base64,!!").is_none());
+        assert!(inline_image("data:text/html,Hello").is_none());
+        assert!(inline_image("file:///a.png").is_none());
+        let too_large = format!("data:image/png,{}", "x".repeat(4 * 1024 * 1024));
+        assert!(inline_image(&too_large).is_none());
+    }
+
     #[test]
     fn only_what_the_page_misses_is_asked_for_again() {
         let art = Artwork::default();

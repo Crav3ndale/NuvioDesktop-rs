@@ -4796,6 +4796,7 @@ version = "0.1.0-beta.4"
 dependencies = [
  "cc",
  "chrono",
+ "data-url",
  "dirs",
  "fast_image_resize",
  "futures",
