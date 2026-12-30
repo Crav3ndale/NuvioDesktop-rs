@@ -23,7 +23,7 @@ use super::models::{
     ServerIndexEntry, ServerItemDetails, ServerLibrary, ServerMediaFacts, ServerMediaKind, ServerPage,
     ServerPlayMethod, ServerPlaybackEvent, ServerPlaybackEventType, ServerPlaybackRequest,
     ServerPlaybackSession, ServerPlaybackTarget, ServerPlayerCapabilities, ServerSession, ServerSignIn,
-    ServerTitle, ServerTitleQuery, ServerTrack, ServerUserState,
+    ServerTitle, ServerTitleQuery, ServerTrack, ServerUserState, is_same_server_origin,
 };
 use super::provider::ServerProvider;
 
@@ -1461,6 +1461,21 @@ impl<const EMBY: bool> MediaBrowserProvider<EMBY> {
             .collect())
     }
 
+    fn subtitle_url(&self, session: &ServerSession, stream: &MediaStream) -> Option<String> {
+        let delivery = stream.delivery_url.as_deref()?.trim();
+        let resolved = if delivery.is_empty() || delivery.starts_with("//") {
+            return None;
+        } else if url::Url::parse(delivery).is_ok() {
+            delivery.to_owned()
+        } else if delivery.starts_with('/') {
+            self.resolve(session, delivery)
+        } else {
+            self.resolve(session, &format!("/{delivery}"))
+        };
+        is_same_server_origin(&session.connection.address, &resolved)
+            .then(|| with_api_key(&resolved, &session.token))
+    }
+
     fn playback_session(
         &self,
         session: &ServerSession,
@@ -1513,20 +1528,10 @@ impl<const EMBY: bool> MediaBrowserProvider<EMBY> {
         let subtitles = source
             .media_streams
             .iter()
-            .filter(|stream| {
-                stream
-                    .kind
-                    .as_deref()
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
-                    && stream
-                        .delivery_method
-                        .as_deref()
-                        .is_some_and(|method| method.eq_ignore_ascii_case("External"))
-            })
+            .filter(|stream| stream.is_external_subtitle())
             .filter_map(|stream| {
-                let delivery_url = stream.delivery_url.as_deref()?;
                 Some(StreamSubtitle {
-                    url: with_api_key(&self.resolve(session, delivery_url), &session.token),
+                    url: self.subtitle_url(session, stream)?,
                     language: stream.language.clone().unwrap_or_else(|| "und".into()),
                     name: stream.display_title.clone(),
                     headers: None,
@@ -1599,6 +1604,15 @@ fn burn_in_subtitles(source: &MediaSource, url: &str) -> Vec<ServerTrack> {
 }
 
 impl MediaStream {
+    fn is_external_subtitle(&self) -> bool {
+        let method = self.delivery_method.as_deref().unwrap_or_default();
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
+            && (method.eq_ignore_ascii_case("External")
+                || (self.is_external && !method.eq_ignore_ascii_case("Encode")))
+    }
+
     fn track(&self, selected: Option<i32>) -> Option<ServerTrack> {
         let index = self.index?;
         Some(ServerTrack {

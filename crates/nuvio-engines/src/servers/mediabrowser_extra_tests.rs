@@ -397,6 +397,40 @@ async fn emby_streams_through_api_root() {
 }
 
 #[test]
+fn emby_keeps_sidecar_delivery_urls_on_the_selected_server() {
+    let emby = provider::<true>();
+    let session = session("emby", "https://media.example.com/proxy");
+    let request = playback_request("item1", Some("ms1"), direct_capabilities());
+    let info = serde_json::from_str(
+        r#"{"MediaSources": [{"Id":"ms1", "SupportsDirectPlay":true, "MediaStreams":[
+            {"Type":"Subtitle", "IsExternal":true, "Language":"spa", "DisplayTitle":"Spanish (SRT)",
+             "DeliveryUrl":"emby/Videos/item1/ms1/Subtitles/3/Stream.srt?version=2"},
+            {"Type":"Subtitle", "IsExternal":true, "DeliveryMethod":"External",
+             "DeliveryUrl":"https://media.example.com/proxy/emby/sub.srt?ApiKey=existing"},
+            {"Type":"Subtitle", "DeliveryMethod":"External", "DeliveryUrl":"https://other.example/sub.srt"},
+            {"Type":"Subtitle", "IsExternal":true, "Index":5, "DeliveryMethod":"Encode", "DeliveryUrl":"/burn"},
+            {"Type":"Subtitle", "DeliveryMethod":"Embed", "DeliveryUrl":"/embedded"},
+            {"Type":"Audio", "IsExternal":true, "DeliveryUrl":"/audio"}
+        ]}]}"#,
+    )
+    .unwrap();
+    let playback = emby.playback_session(&session, &request, info, "d1").unwrap();
+    assert_eq!(playback.subtitles.len(), 2);
+    let spanish = &playback.subtitles[0];
+    assert_eq!(spanish.language, "spa");
+    assert_eq!(spanish.name.as_deref(), Some("Spanish (SRT)"));
+    assert_eq!(
+        spanish.url,
+        "https://media.example.com/proxy/emby/Videos/item1/ms1/Subtitles/3/Stream.srt?version=2&api_key=secret"
+    );
+    assert_eq!(
+        playback.subtitles[1].url,
+        "https://media.example.com/proxy/emby/sub.srt?ApiKey=existing"
+    );
+    assert_eq!(playback.burn_in_subtitles.len(), 1);
+}
+
+#[test]
 fn leaves_embedded_subtitles_to_the_player() {
     let jellyfin = provider::<false>();
     let session = session("jellyfin", "https://media.example.com/jellyfin");
