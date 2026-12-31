@@ -6,7 +6,7 @@
 
 A native desktop client for [Nuvio](https://github.com/NuvioMedia/NuvioDesktop), built with Rust, [GPUI](https://www.gpui.rs/) and libmpv. Play a local file, browse catalogs from your add-ons or media server, and resume watching from your profile.
 
-**Beta.** Find published builds on [GitHub Releases](https://github.com/haaihond/NuvioDesktop-rs/releases). Choose **Settings → About → Check for updates** to [check for newer betas](docs/updater.md). See the [current test results and known gaps](docs/gpui/CURRENT.md) before relying on a build.
+**Beta.** Find published builds on [GitHub Releases](https://github.com/haaihond/NuvioDesktop-rs/releases). Choose **Settings → About → Check for updates** to [check for and download newer betas](docs/updater.md). See the [current test results and known gaps](docs/gpui/CURRENT.md) before relying on a build.
 
 | [Player](docs/screenshots/player.png) | [Appearance settings](docs/screenshots/appearance.png) |
 | --- | --- |

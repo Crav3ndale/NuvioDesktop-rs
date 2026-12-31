@@ -55,6 +55,7 @@ mod watching;
 
 #[derive(Default)]
 pub(super) struct Screen {
+    update: release_check::Update,
     category: Category,
     category_focus: OnceCell<[FocusHandle; CATEGORIES.len()]>,
     content_focus: OnceCell<FocusHandle>,

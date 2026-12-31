@@ -34,7 +34,8 @@ inventory and the corresponding installers. A plain development build is
 suitable for local packaging tests but cannot be discovered as a beta.
 
 The app reads GitHub metadata only after a click. It checks filenames and upload
-state. It never follows asset links, downloads packages or installs updates.
+state. A separate click downloads the matching installer and verifies the byte
+count and SHA-256 against GitHub metadata. Installation is manual.
 Verify the final artifacts, licenses, corresponding source and platform signatures
 before distribution.
 
