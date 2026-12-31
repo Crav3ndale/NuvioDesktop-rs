@@ -178,9 +178,14 @@ pub(super) struct Room<'a> {
     pub(super) page: &'a ScrollHandle,
 }
 
-fn row_min_height(a: &Desktop, card_height: f32) -> f32 {
+fn home_items(items: &[MetaPreview]) -> &[MetaPreview] {
+    &items[..items.len().min(services::home::ROW_ITEMS)]
+}
+
+/// Pending rows use the profile's usual shape. Reserve the date line even when a year is missing.
+pub(super) fn home_height(a: &Desktop, items: &[MetaPreview]) -> f32 {
     let look = look(a);
-    let mut height = 32. + 10. + card_height + 12.;
+    let mut height = 32. + 10. + row_card_height(look, home_items(items)) + 12.;
     if !a.data.as_ref().is_some_and(|d| d.poster.hide_labels_enabled) {
         height += 6. + lines::height(15.12, 21.6);
         if !look.landscape {
@@ -198,11 +203,6 @@ fn row_card_height(look: Look, items: &[MetaPreview]) -> f32 {
         .unwrap_or(look.height)
 }
 
-/// Match a pending row to the profile's usual posters and label lines.
-pub(super) fn home_height(a: &Desktop) -> f32 {
-    row_min_height(a, look(a).height)
-}
-
 pub(super) fn rail(
     rail: &Arc<Rail>,
     index: usize,
@@ -218,12 +218,11 @@ pub(super) fn rail(
     });
     let head = header(("shelf-head", index), title, room.pad, open, a, cx);
     let shelf = Shelf {
-        items: &rail.items[..rail.items.len().min(services::home::ROW_ITEMS)],
+        items: home_items(&rail.items),
         ..of(rail, index)
     };
-    let card_height = row_card_height(look(a), shelf.items);
-    // A missing release year should not move the shelf below this one.
-    row(shelf, head, room, a, cx).min_h(px(row_min_height(a, card_height)))
+    let height = home_height(a, shelf.items);
+    row(shelf, head, room, a, cx).min_h(px(height))
 }
 
 /// A row with everything a search found, which leads nowhere else.

@@ -363,9 +363,10 @@ impl Player {
                     }
                 }
                 let empty_reply = loading && shown.items.is_empty();
-                if empty_reply {
-                    home.dismiss_placeholder(&id);
+                if loading {
+                    a.resolve_home_placeholder(&id, &shown.items);
                 }
+                let home = &mut a.home;
                 let changed = home
                     .feed
                     .loaded
@@ -389,8 +390,8 @@ impl Player {
             }
             HomeEvent::Failed(id) => {
                 home.feed.pending.remove(&id);
-                home.dismiss_placeholder(&id);
-                home.feed.failed.insert(id);
+                a.resolve_home_placeholder(&id, &[]);
+                a.home.feed.failed.insert(id);
                 self.publish_home_rows();
                 self.publish_home_hero(cx);
             }
@@ -486,18 +487,22 @@ impl Player {
     }
 }
 
-impl Home {
-    fn dismiss_placeholder(&self, id: &str) {
-        for &shelf in &self.shelves {
+impl Desktop {
+    fn resolve_home_placeholder(&self, id: &str, items: &[MetaPreview]) {
+        let home = &self.home;
+        for &shelf in &home.shelves {
             if let Shelf::Pending(source) = shelf
-                && self.feed.definitions[source].id.as_ref() == id
+                && home.feed.definitions[source].id.as_ref() == id
             {
-                self.rows.remove(&self.scroll, (0, source), ROWS_GAP);
+                let height = (!items.is_empty()).then(|| poster_shelf::home_height(self, items));
+                home.rows.resolve(&home.scroll, (0, source), height, ROWS_GAP);
                 break;
             }
         }
     }
+}
 
+impl Home {
     /// None means the current banner is still waiting for its source.
     fn catalog_slides(&mut self) -> Option<Vec<MetaPreview>> {
         let (feed, settings) = (&self.feed, &self.settings);
