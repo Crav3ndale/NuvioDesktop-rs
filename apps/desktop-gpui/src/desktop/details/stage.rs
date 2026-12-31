@@ -139,8 +139,11 @@ pub(in crate::desktop) fn backdrop(
             .h(px(tall))
             .overflow_hidden()
             .opacity(1. - faded);
-        if let Some((cache, url)) = cache.zip(picture) {
-            stage = stage.children(backdrop::picture(tall, true, scale, 1., |piece| {
+        let banner_alpha = if plays { 1. - share } else { 1. };
+        if banner_alpha > 0.001
+            && let Some((cache, url)) = cache.zip(picture)
+        {
+            stage = stage.children(backdrop::picture(tall, true, scale, banner_alpha, |piece| {
                 a.artwork.banner(cache.clone(), url.clone(), pan, piece)
             }));
         }

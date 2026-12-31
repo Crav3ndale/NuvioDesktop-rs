@@ -212,24 +212,27 @@ fn backdrop(
                 .h(px(stage.height)),
         );
     }
+    let banner_alpha = if cinematic && plays { 1. - trailer } else { 1. };
     if let Some(cache) = cache {
-        for layer in layers {
-            let Some(url) = home.slides.get(layer.index).and_then(picture_of) else {
-                continue;
-            };
-            let pan = Pan {
-                x: -layer.offset * stage.width * PICTURE_SHIFT,
-                y: behind,
-                zoom: growth * stretched,
-                from_top: stage.stretch > 0.01,
-            };
-            view = view.children(picture(
-                stage.backdrop,
-                cinematic,
-                window.scale_factor(),
-                layer.alpha,
-                |piece| a.artwork.banner(cache.clone(), url.clone(), pan, piece),
-            ));
+        if banner_alpha > 0.001 {
+            for layer in layers {
+                let Some(url) = home.slides.get(layer.index).and_then(picture_of) else {
+                    continue;
+                };
+                let pan = Pan {
+                    x: -layer.offset * stage.width * PICTURE_SHIFT,
+                    y: behind,
+                    zoom: growth * stretched,
+                    from_top: stage.stretch > 0.01,
+                };
+                view = view.children(picture(
+                    stage.backdrop,
+                    cinematic,
+                    window.scale_factor(),
+                    layer.alpha * banner_alpha,
+                    |piece| a.artwork.banner(cache.clone(), url.clone(), pan, piece),
+                ));
+            }
         }
         if still && arrived && count > 1 {
             // The titles next to it have to be there when the banner turns.
