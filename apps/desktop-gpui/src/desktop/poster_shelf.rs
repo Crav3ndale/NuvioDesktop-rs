@@ -178,10 +178,9 @@ pub(super) struct Room<'a> {
     pub(super) page: &'a ScrollHandle,
 }
 
-/// Match a pending row to the profile's usual posters and label lines.
-pub(super) fn home_height(a: &Desktop) -> f32 {
+fn row_min_height(a: &Desktop, card_height: f32) -> f32 {
     let look = look(a);
-    let mut height = 32. + 10. + look.height + 12.;
+    let mut height = 32. + 10. + card_height + 12.;
     if !a.data.as_ref().is_some_and(|d| d.poster.hide_labels_enabled) {
         height += 6. + lines::height(15.12, 21.6);
         if !look.landscape {
@@ -189,6 +188,19 @@ pub(super) fn home_height(a: &Desktop) -> f32 {
         }
     }
     height
+}
+
+fn row_card_height(look: Look, items: &[MetaPreview]) -> f32 {
+    items
+        .iter()
+        .map(|item| shaped(look, item).height)
+        .reduce(f32::max)
+        .unwrap_or(look.height)
+}
+
+/// Match a pending row to the profile's usual posters and label lines.
+pub(super) fn home_height(a: &Desktop) -> f32 {
+    row_min_height(a, look(a).height)
 }
 
 pub(super) fn rail(
@@ -209,8 +221,9 @@ pub(super) fn rail(
         items: &rail.items[..rail.items.len().min(services::home::ROW_ITEMS)],
         ..of(rail, index)
     };
+    let card_height = row_card_height(look(a), shelf.items);
     // A missing release year should not move the shelf below this one.
-    row(shelf, head, room, a, cx).min_h(px(home_height(a)))
+    row(shelf, head, room, a, cx).min_h(px(row_min_height(a, card_height)))
 }
 
 /// A row with everything a search found, which leads nowhere else.
@@ -335,5 +348,25 @@ mod tests {
         assert_eq!(size(wide, PosterShape::Square), (288., 163., true));
         assert_eq!(preview_limit(1200., 28., 176.), 18);
         assert_eq!(preview_limit(5000., 28., 176.), 27);
+    }
+
+    #[test]
+    fn a_row_reserves_the_height_of_its_own_poster_shapes() {
+        use nuvio_core::meta::PosterShape;
+        let item = |poster_shape| MetaPreview {
+            poster_shape,
+            ..Default::default()
+        };
+        let portrait = Look::shelf(176., false);
+        assert_eq!(row_card_height(portrait, &[item(PosterShape::Landscape)]), 163.);
+        assert_eq!(row_card_height(portrait, &[item(PosterShape::Square)]), 176.);
+        assert_eq!(
+            row_card_height(
+                portrait,
+                &[item(PosterShape::Landscape), item(PosterShape::Poster)]
+            ),
+            261.
+        );
+        assert_eq!(row_card_height(portrait, &[]), 261.);
     }
 }
