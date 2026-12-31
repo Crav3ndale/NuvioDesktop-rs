@@ -4,7 +4,7 @@ Use the [native packaging guide](gpui/native-packaging/README.md) for the comman
 required runtime files and platform checks. The packager takes an already built
 executable and writes to a new output directory.
 
-The platform workflows are manual. Automatic [pull request checks](testing.md#automatic-github-checks) build disposable local-profile binaries without uploading them. Sign-in builds on `main` use the provider’s published Nuvio client settings.
+Use [Build Desktop Release](publishing.md) for all platforms or run one platform workflow manually. Automatic [pull request checks](testing.md#automatic-github-checks) build disposable local-profile binaries without uploading them. Sign-in builds on `main` use the provider’s published Nuvio client settings.
 
 ## Optional integrations
 

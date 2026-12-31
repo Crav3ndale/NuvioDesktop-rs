@@ -1,5 +1,14 @@
 name: Build macOS
 on:
+  workflow_call:
+    secrets:
+      TMDB_API_KEY: {required: false}
+    inputs:
+      output: {type: string, required: true}
+      profile: {type: string, required: true}
+      account: {type: boolean, required: true}
+      verify: {type: boolean, required: true}
+      arch: {type: string, required: true}
   workflow_dispatch:
     inputs:
       output:

@@ -1,6 +1,14 @@
 name: Build Windows
-# Manual only. It publishes nothing: the selected files are artifacts of the run for a week.
+# Standalone or called by the release workflow. Only the publisher can write releases.
 on:
+  workflow_call:
+    secrets:
+      TMDB_API_KEY: {required: false}
+    inputs:
+      output: {type: string, required: true}
+      profile: {type: string, required: true}
+      account: {type: boolean, required: true}
+      verify: {type: boolean, required: true}
   workflow_dispatch:
     inputs:
       output:

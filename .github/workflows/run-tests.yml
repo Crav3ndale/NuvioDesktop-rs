@@ -51,6 +51,7 @@ jobs:
           python3 -B -m unittest discover -s tools/package-native/windows-shaders
           python3 -B tools/test_profile_report.py
           python3 -B ../../tools/official-account/test_config.py
+          python3 -B ../../.github/scripts/test_publish_beta.py
           python3 -B ../../tools/msys2-siglevel/test_sigpolicy.py
           python3 -B tools/test_architecture.py
           cargo fetch --locked --target x86_64-unknown-linux-gnu

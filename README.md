@@ -64,7 +64,7 @@ Press **Space** to pause, **S** to choose subtitles and **P** for picture-in-pic
 [GitHub Actions](.github/workflows/run-tests.yml) tests the Rust workspaces and builds the app on Linux, Windows and macOS for pull requests and pushes to `main`. See [what each platform checks](docs/testing.md#automatic-github-checks).
 
 - [Contribute or report a bug](CONTRIBUTING.md) · [Report a security issue privately](SECURITY.md)
-- [Test the desktop app](docs/testing.md) · [Build and verify installers](docs/installer-review.md) · [How release checks work](docs/updater.md)
+- [Test the desktop app](docs/testing.md) · [Build and verify installers](docs/installer-review.md) · [Publish a beta](docs/publishing.md) · [How release checks work](docs/updater.md)
 - [Migration history and archived comparisons](docs/archive/README.md)
 
 ## License and credits

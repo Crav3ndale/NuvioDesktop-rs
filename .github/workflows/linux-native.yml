@@ -1,5 +1,13 @@
 name: Build Linux
 on:
+  workflow_call:
+    secrets:
+      TMDB_API_KEY: {required: false}
+    inputs:
+      output: {type: string, required: true}
+      profile: {type: string, required: true}
+      account: {type: boolean, required: true}
+      verify: {type: boolean, required: true}
   workflow_dispatch:
     inputs:
       output:
@@ -191,7 +199,7 @@ jobs:
         run: bash ../../.github/scripts/linux-smoke.sh wayland "$SMOKE_BIN" "$ACCOUNT_MODE"
   flatpak:
     needs: build
-    # Also after a failed check of the build, which publish-beta.py looks at by itself.
+    # Keep a usable Flatpak for diagnosis even when a later smoke test fails.
     if: "!cancelled() && needs.build.outputs.tree == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 60

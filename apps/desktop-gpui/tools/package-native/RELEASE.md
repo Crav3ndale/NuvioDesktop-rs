@@ -22,7 +22,7 @@ notarize, install, upload or invoke CI.
 
 ## Beta discovery
 
-The three manual build workflows enable [beta checks](../../../../docs/updater.md)
+The [desktop release workflow](../../../../docs/publishing.md) and individual platform builds enable [beta checks](../../../../docs/updater.md)
 against the public [NuvioDesktop-rs releases](https://github.com/haaihond/NuvioDesktop-rs/releases).
 Local builds can opt in by setting
 `NUVIO_GPUI_RELEASE_PAGE=https://github.com/haaihond/NuvioDesktop-rs/releases` at build time.
