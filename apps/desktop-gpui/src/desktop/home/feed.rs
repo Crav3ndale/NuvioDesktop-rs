@@ -721,6 +721,43 @@ mod tests {
     }
 
     #[test]
+    fn shorter_shelves_above_the_viewport_keep_the_next_card_in_place() {
+        use nuvio_core::meta::PosterShape;
+        let mut a = Desktop::new();
+        a.home.feed = feed(&["wide", "square", "visible", "below"]);
+        a.home.shelves = a.home.feed.shelves(&[], &[]).1;
+        let page = &a.home.scroll;
+        let height = poster_shelf::home_height(&a, &[]);
+        let mut walk = a.home.rows.walk(page, None, poster_shelf::measures(&a), ROWS_GAP);
+        for source in 0..4 {
+            walk.reserved((0, source), height, div);
+        }
+        let third_top = 2. * (height + ROWS_GAP);
+        page.set_offset(gpui::point(px(0.), px(-third_top - 5.)));
+        let screen_y = |top: f32| top + f32::from(page.offset().y);
+        let before = screen_y(third_top);
+        let item = |poster_shape| MetaPreview {
+            poster_shape,
+            ..Default::default()
+        };
+
+        // The extra portrait beyond the rendered preview must not make this a tall row.
+        let mut wide = vec![item(PosterShape::Landscape); services::home::ROW_ITEMS];
+        wide.push(item(PosterShape::Poster));
+        a.resolve_home_placeholder("wide", &wide);
+        assert!((screen_y(third_top - 98.) - before).abs() < 0.01);
+
+        // A second reply before layout must use the updated position of the square shelf.
+        a.resolve_home_placeholder("square", &[item(PosterShape::Square)]);
+        assert!((screen_y(third_top - 98. - 85.) - before).abs() < 0.01);
+
+        let anchored = page.offset();
+        a.resolve_home_placeholder("visible", &wide);
+        a.resolve_home_placeholder("below", &wide);
+        assert_eq!(page.offset(), anchored);
+    }
+
+    #[test]
     fn pending_shelves_keep_their_saved_place_among_collections() {
         let mut feed = feed(&["a", "b"]);
         answer(&mut feed, "b", 1);
