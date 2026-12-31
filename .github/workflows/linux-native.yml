@@ -13,7 +13,7 @@ on:
         type: boolean
         default: true
       account:
-        description: "Sign-in with the operator's published public client settings (requires main, turn off for a local profile only)"
+        description: "Nuvio sign-in and configured public integrations (requires main, turn off for a local profile only)"
         type: boolean
         default: true
         required: true
@@ -60,6 +60,14 @@ jobs:
           python3 -B tools/test_architecture.py
           python3 -B tools/check-architecture.py
       - name: Build the native executable
+        env:
+          TRAKT_CLIENT_ID: ${{ inputs.account && vars.TRAKT_CLIENT_ID || '' }}
+          TRAKT_REDIRECT_URI: ${{ inputs.account && vars.TRAKT_REDIRECT_URI || '' }}
+          SIMKL_CLIENT_ID: ${{ inputs.account && vars.SIMKL_CLIENT_ID || '' }}
+          MDBLIST_CLIENT_ID: ${{ inputs.account && vars.MDBLIST_CLIENT_ID || '' }}
+          PREMIUMIZE_CLIENT_ID: ${{ inputs.account && vars.PREMIUMIZE_CLIENT_ID || '' }}
+          IMDB_RATINGS_API_BASE_URL: ${{ inputs.account && vars.IMDB_RATINGS_API_BASE_URL || '' }}
+          TMDB_API_KEY: ${{ inputs.account && secrets.TMDB_API_KEY || '' }}
         run: bash ../../.github/scripts/build-unix.sh
       - name: Fetch the engines and tools, each by its pin
         if: inputs.output != 'executable'

@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       account:
-        description: "Sign-in with the operator's published public client settings (without it, a local profile only)"
+        description: "Nuvio sign-in and configured public integrations (without it, a local profile only)"
         type: boolean
         default: true
         required: true
@@ -76,9 +76,16 @@ jobs:
         working-directory: apps/desktop-gpui
         env:
           WITH_ACCOUNT: ${{ inputs.account }}
+          TRAKT_CLIENT_ID: ${{ inputs.account && vars.TRAKT_CLIENT_ID || '' }}
+          TRAKT_REDIRECT_URI: ${{ inputs.account && vars.TRAKT_REDIRECT_URI || '' }}
+          SIMKL_CLIENT_ID: ${{ inputs.account && vars.SIMKL_CLIENT_ID || '' }}
+          MDBLIST_CLIENT_ID: ${{ inputs.account && vars.MDBLIST_CLIENT_ID || '' }}
+          PREMIUMIZE_CLIENT_ID: ${{ inputs.account && vars.PREMIUMIZE_CLIENT_ID || '' }}
+          IMDB_RATINGS_API_BASE_URL: ${{ inputs.account && vars.IMDB_RATINGS_API_BASE_URL || '' }}
+          TMDB_API_KEY: ${{ inputs.account && secrets.TMDB_API_KEY || '' }}
         run: |
           $ErrorActionPreference = 'Stop'
-          # Runner secrets must never enter downloadable binaries.
+          # Only use TMDB keys approved for distribution in the downloadable binary.
           if ($env:WITH_ACCOUNT -eq 'true') {
             python ../../tools/official-account/build-official-account.py $env:PROFILE_NAME
             $built = Join-Path $env:RUNNER_TEMP 'official-account-artifact\nuvio-gpui-account-enabled.exe'
