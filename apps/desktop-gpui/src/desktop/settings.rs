@@ -79,7 +79,7 @@ pub(super) struct Screen {
     /// The same for the list of addons.
     addon_changes: u64,
     /// The last change that is being saved. The next one waits for it.
-    saving: Option<tokio::task::JoinHandle<()>>,
+    saving: Option<ProgressBarrier>,
     /// A dialog waits for an answer from outside.
     asking: bool,
     text_error: String,
