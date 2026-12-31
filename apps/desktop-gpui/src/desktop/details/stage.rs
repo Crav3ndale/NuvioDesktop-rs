@@ -139,11 +139,9 @@ pub(in crate::desktop) fn backdrop(
             .h(px(tall))
             .overflow_hidden()
             .opacity(1. - faded);
-        let banner_alpha = if plays { 1. - share } else { 1. };
-        if banner_alpha > 0.001
-            && let Some((cache, url)) = cache.zip(picture)
-        {
-            stage = stage.children(backdrop::picture(tall, true, scale, banner_alpha, |piece| {
+        let cover = if plays { share } else { 0. };
+        if let Some((cache, url)) = cache.zip(picture) {
+            stage = stage.children(backdrop::picture(tall, true, scale, 1., cover, |piece| {
                 a.artwork.banner(cache.clone(), url.clone(), pan, piece)
             }));
         }
@@ -151,7 +149,7 @@ pub(in crate::desktop) fn backdrop(
             preview.fit(width, tall, window.scale_factor(), true);
         }
         if plays {
-            stage = stage.children(backdrop::picture(tall, true, scale, share, |piece| {
+            stage = stage.children(backdrop::picture(tall, true, scale, share, 0., |piece| {
                 preview.piece(piece).expect("a trailer that plays has a frame")
             }));
         }
