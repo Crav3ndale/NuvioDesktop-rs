@@ -422,6 +422,8 @@ pub struct Desktop {
     keyboard: spatial::keyboard::Keyboard,
     wheel: wheel::Wheel,
     controller: Option<controller::Transport>,
+    /// Enter or Space is down, and something on the page acted on it.
+    press_taken: bool,
     artwork: art::Artwork,
     appearance: services::Appearance,
     nav_hovered: bool,
@@ -563,6 +565,7 @@ impl Desktop {
             keyboard: Default::default(),
             wheel: Default::default(),
             controller: None,
+            press_taken: false,
             artwork: Default::default(),
             appearance: Default::default(),
             nav_hovered: false,

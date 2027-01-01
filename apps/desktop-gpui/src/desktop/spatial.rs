@@ -1046,6 +1046,12 @@ impl Spatial {
         glides.find(|glide| !glide.pane.is_row()).map(|glide| glide.to)
     }
 
+    /// What has the focus was drawn with this id.
+    #[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
+    pub(super) fn is_on_drawn(&self, id: &'static str, window: &Window) -> bool {
+        matches!(self.focused(window), Some(Key::Drawn(drawn, _)) if drawn == ElementId::from(id))
+    }
+
     /// As if no row had been in use yet.
     #[cfg(all(test, feature = "offscreen-fixtures", target_os = "linux"))]
     pub(super) fn forget_rows(&self) {

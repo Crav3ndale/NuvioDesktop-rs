@@ -299,7 +299,21 @@ pub fn render(v: &mut Player, window: &mut Window, cx: &mut Context<Player>) -> 
         .tab_stop(false)
         .track_focus(&v.focus)
         .child(navigation)
+        // What acts on Enter or Space as it goes down would be clicked as it comes up as well, and a
+        // switch would turn back. Only a press that nothing took may become a click.
+        .capture_key_down(cx.listener(|v, event: &gpui::KeyDownEvent, _, _| {
+            v.app().press_taken = matches!(event.keystroke.key.as_str(), "enter" | "space");
+        }))
+        .capture_key_up(cx.listener(|v, event: &gpui::KeyUpEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && std::mem::take(&mut v.app().press_taken)
+            {
+                cx.stop_propagation();
+            }
+        }))
         .on_key_down(cx.listener(|v, event: &gpui::KeyDownEvent, window, cx| {
+            // It came all the way here.
+            v.app().press_taken = false;
             if v.switcher_key(event, cx) {
                 cx.stop_propagation();
                 return;

@@ -2519,6 +2519,87 @@ mod resize;
 
 #[test]
 #[ignore = "run tools/verify-desktop.sh with Vulkan/real fonts"]
+fn real_desktop_one_press_turns_a_switch_once() {
+    use nuvio_controller::{ControllerDirection, ControllerEvent, XboxButton};
+    let base = PathBuf::from(std::env::var_os("NUVIO_APP_SMOKE_DIR").expect("Use verify-desktop.sh"));
+    let root = base.join("switches");
+    std::fs::create_dir_all(&root).unwrap();
+    let host = Host::configured(&root, "", "").unwrap();
+    rt().block_on(host.select(1, "")).unwrap();
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(crate::assets::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    app.update(|cx| crate::assets::load_fonts(cx));
+    let win = app
+        .open_window(size(px(1024.), px(576.)), move |w, cx| {
+            cx.new(|cx| {
+                let mut view = Player::new(w, cx);
+                view.start_host(move || Ok(host), cx);
+                view
+            })
+        })
+        .unwrap();
+    app.update_window(win.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    wait(&mut app, win, "Home", |v| {
+        v.desktop.as_ref().is_some_and(|a| {
+            a.data.is_some() && !a.loading && matches!(a.page, Page::Section(Section::Home))
+        })
+    });
+    action(&mut app, win, |v, cx| v.open_setting("Advanced", cx));
+    wait(&mut app, win, "Advanced", |v| {
+        let a = v.desktop.as_ref().unwrap();
+        matches!(&a.page, Page::Setting(name) if name == "Advanced") && !a.loading
+    });
+    let send = |app: &mut HeadlessAppContext, event| {
+        app.update_window(win.into(), |root, w, cx| {
+            w.draw(cx).clear(cx);
+            let player = root.downcast::<Player>().ok().unwrap();
+            player.update(cx, |v, cx| super::controller::inject_shell_event(v, event, w, cx))
+        })
+        .unwrap();
+        app.run_until_parked();
+    };
+    let is_on = |app: &mut HeadlessAppContext| app.update(|cx| super::controller_sounds::is_on(cx));
+    let button = XboxButton::A;
+    let focused = |app: &mut HeadlessAppContext| {
+        app.update_window(win.into(), |root, w, cx| {
+            let player = root.downcast::<Player>().ok().unwrap();
+            let spatial = player.read(cx).desktop.as_ref().unwrap().spatial.clone();
+            spatial.is_on_drawn("controller-sounds", w)
+        })
+        .unwrap()
+    };
+    for _ in 0..12 {
+        if focused(&mut app) {
+            break;
+        }
+        let (direction, is_repeat) = (ControllerDirection::Down, false);
+        send(&mut app, ControllerEvent::Navigate { direction, is_repeat });
+    }
+    assert!(focused(&mut app), "the switch for the sounds");
+    let first = is_on(&mut app);
+    for n in 1..5 {
+        send(&mut app, ControllerEvent::ButtonPressed { button });
+        assert_eq!(is_on(&mut app), first ^ (n % 2 == 1), "press {n} of the gamepad");
+    }
+    for key in ["enter", "space"] {
+        let before = is_on(&mut app);
+        app.update_window(win.into(), |_, w, cx| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            w.dispatch_keystroke(keystroke.clone(), cx);
+            w.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
+        })
+        .unwrap();
+        app.run_until_parked();
+        assert_ne!(is_on(&mut app), before, "{key} of a keyboard");
+    }
+}
+
+#[test]
+#[ignore = "run tools/verify-desktop.sh with Vulkan/real fonts"]
 fn real_desktop_spatial_keyboard_and_controller() {
     use crate::services::continue_watching::Setting;
     use nuvio_controller::{ControllerDirection, ControllerEvent, XboxButton};
