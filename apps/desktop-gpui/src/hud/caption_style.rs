@@ -7,8 +7,8 @@ use super::{
 use crate::services::subtitle_fonts;
 use gpui::SharedString;
 use nuvio_core::subtitle_style::{
-    BOTTOM_OFFSET_MAX, COLOR_SWATCHES, FONT_SIZE_MAX_SP, FONT_SIZE_MIN_SP, SubtitleStyleState, color_alpha,
-    with_alpha_percent,
+    BOTTOM_OFFSET_MAX, COLOR_SWATCHES, FONT_SIZE_MAX_SP, FONT_SIZE_MIN_SP, OUTLINE_WIDTH_MAX,
+    OUTLINE_WIDTH_MIN, SubtitleStyleState, color_alpha, with_alpha_percent,
 };
 
 /// The profile's two styles, as the player has them.
@@ -45,6 +45,7 @@ pub(crate) enum Edit {
     BackgroundOpacity(i32),
     Outline,
     OutlineColor(usize),
+    OutlineWidth(i32),
     Shadow,
     ShadowOpacity(i32),
     ShadowSize(i32),
@@ -78,6 +79,9 @@ fn edit(style: &mut SubtitleStyleState, edit: Edit) {
             if let Some(color) = COLOR_SWATCHES.get(swatch) {
                 style.outline_color = (*color).into();
             }
+        }
+        Edit::OutlineWidth(by) => {
+            style.outline_width = (style.outline_width + by).clamp(OUTLINE_WIDTH_MIN, OUTLINE_WIDTH_MAX);
         }
         Edit::Shadow => look.shadow_enabled = !look.shadow_enabled,
         Edit::ShadowOpacity(by) => look.shadow_opacity = (look.shadow_opacity + by).clamp(0, 100),
@@ -255,10 +259,8 @@ impl Player {
                 cx,
             ));
         }
-        // An ASS subtitle looks as its author made it until the user says otherwise.
-        if !ass || style.appearance.customize_ass {
-            card = controls(card, style, &self.caption_fonts, cx);
-        }
+        // Keep controls accessible for ASS even when full override is off so font size still scales.
+        card = controls(card, style, &self.caption_fonts, cx);
         let reset = text("subtitle_reset_appearance", "Reset appearance");
         card = card
             .child(self.caption_sync_section(cx))
@@ -439,6 +441,13 @@ fn controls(card: Div, style: &SubtitleStyleState, fonts: &CaptionFonts, cx: &Co
             text("compose_player_outline_color", "Outline Color"),
             &style.outline_color,
             Edit::OutlineColor,
+            cx,
+        ))
+        .child(steps(
+            "caption-outline-width",
+            text("subtitle_outline_width", "Outline width"),
+            style.outline_width.to_string(),
+            [Edit::OutlineWidth(-1), Edit::OutlineWidth(1)],
             cx,
         ))
     })
@@ -679,14 +688,20 @@ mod tests {
         for _ in 0..40 {
             edit(&mut style, Edit::FontSize(2));
             edit(&mut style, Edit::BottomOffset(-5));
+            edit(&mut style, Edit::OutlineWidth(1));
             edit(&mut style, Edit::ShadowSize(-1));
             edit(&mut style, Edit::ShadowOpacity(5));
         }
         assert_eq!((style.font_size_sp, style.bottom_offset), (FONT_SIZE_MAX_SP, 0));
+        assert_eq!(style.outline_width, OUTLINE_WIDTH_MAX);
         assert_eq!(
             (style.appearance.shadow_size, style.appearance.shadow_opacity),
             (1, 100)
         );
+        for _ in 0..10 {
+            edit(&mut style, Edit::OutlineWidth(-1));
+        }
+        assert_eq!(style.outline_width, OUTLINE_WIDTH_MIN);
         // A colour keeps the opacity, and the opacity keeps the colour.
         edit(&mut style, Edit::TextOpacity(50));
         edit(&mut style, Edit::TextColor(1));

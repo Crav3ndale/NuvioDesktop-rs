@@ -1334,9 +1334,7 @@ impl MpvSession {
 
     pub fn apply_subtitle_style(&self, style: &SubtitleStyle, appearance: &SubtitleAppearance) {
         let style = style.normalized();
-        if !appearance.fonts_dir.is_empty() {
-            self.set_string("sub-fonts-dir", &appearance.fonts_dir);
-        }
+        self.set_string("sub-fonts-dir", &appearance.fonts_dir);
         self.set_string("sub-font", &appearance.font);
         // libmpv aliases sub-shadow-color to sub-back-color. A transparent
         // background must not erase the shadow, and changing a font must
