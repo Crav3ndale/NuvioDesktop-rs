@@ -32,6 +32,8 @@ keyboard of Windows. The idea and the buttons are those of NuvioDeck's `InAppOsk
 | LT, left stick pressed | symbols, capitals (once, locked, off) |
 | Menu | searches or sends; in other fields it only closes the keyboard |
 
+With the keyboard closed, X in the search field clears it.
+
 Passwords, PINs and keys still need a real keyboard. A press on a real keyboard closes the one on screen.
 
 ## The gamepad

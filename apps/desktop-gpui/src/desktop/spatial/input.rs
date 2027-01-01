@@ -74,6 +74,19 @@ impl Player {
         handles.and_then(|handles| handles.selected(window)).is_some()
     }
 
+    /// X in the search, as its hint says. In other fields it does nothing.
+    fn clear_written_search(&mut self, cx: &mut Context<Self>) {
+        let fields = &mut self.app().fields;
+        if fields.focus != Some(Field::Search) || fields.search.is_empty() {
+            return;
+        }
+        fields.search.clear();
+        fields.focus_on(Field::Search);
+        play(Sound::Back, cx);
+        self.on_query_edit(cx);
+        cx.notify();
+    }
+
     /// The arrows. Up and down also lead out of a text field.
     pub(in crate::desktop) fn spatial_key(
         &mut self,
@@ -270,6 +283,10 @@ fn run(pad: Pad, player: &gpui::Entity<Player>, spatial: &Spatial, window: &mut 
             } else {
                 press("escape", window, cx);
             }
+        }
+        // The field would take the key's name for text.
+        Pad::Menu if player.read(cx).writes(window) => {
+            player.update(cx, |v, cx| v.clear_written_search(cx));
         }
         Pad::Menu => {
             let at = spatial.focused_center(window);

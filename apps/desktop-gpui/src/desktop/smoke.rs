@@ -2813,6 +2813,18 @@ fn real_desktop_controller_types_on_the_screen_keyboard() {
     }
     assert_eq!(text(&mut app), "Trr");
 
+    // X clears the search once the keyboard is closed, and no name of a key is written.
+    press(&mut app, XboxButton::B);
+    press(&mut app, XboxButton::X);
+    assert_eq!(text(&mut app), "");
+    assert!(!open(&mut app));
+    press(&mut app, XboxButton::X);
+    assert_eq!(text(&mut app), "");
+    press(&mut app, XboxButton::A);
+    press(&mut app, XboxButton::A);
+    press(&mut app, XboxButton::A);
+    assert_eq!(text(&mut app), "tt");
+
     // A key of a real keyboard puts it away and still does its work.
     app.update_window(win.into(), |_, w, cx| {
         w.draw(cx).clear(cx);
@@ -2821,14 +2833,14 @@ fn real_desktop_controller_types_on_the_screen_keyboard() {
     .unwrap();
     app.run_until_parked();
     assert!(!open(&mut app));
-    assert_eq!(text(&mut app), "Tr");
+    assert_eq!(text(&mut app), "t");
 
     // The Menu button searches.
     press(&mut app, XboxButton::A);
     assert!(open(&mut app));
     press(&mut app, XboxButton::Menu);
     assert!(!open(&mut app));
-    assert_eq!(text(&mut app), "Tr");
+    assert_eq!(text(&mut app), "t");
 }
 
 #[test]
