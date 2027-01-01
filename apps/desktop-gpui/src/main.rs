@@ -16,6 +16,8 @@ mod keep_awake;
 mod launch;
 mod locale;
 mod locale_format;
+#[cfg(any(target_os = "macos", test))]
+mod mac_menu;
 mod main_window_state;
 #[cfg(target_os = "linux")]
 mod menu_entry;
@@ -247,6 +249,8 @@ where
 {
     assets::load_fonts(cx);
     locale::initialize(cx);
+    #[cfg(target_os = "macos")]
+    mac_menu::start(cx);
     let saved = state_file
         .filter(|_| matches!(launch, launch::Launch::App(_)))
         .map(|path| main_window_state::WindowStore::for_app(path, cx));
