@@ -97,6 +97,7 @@ fn main() -> std::process::ExitCode {
 
     let failed = std::sync::Arc::new(StartupStatus::default());
     let opening_failed = failed.clone();
+    ui_scale::load();
     let app = ui_scale::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| {
         if let Some(link) = urls.iter().rev().take(32).find_map(|u| launch::app_link(u)) {
