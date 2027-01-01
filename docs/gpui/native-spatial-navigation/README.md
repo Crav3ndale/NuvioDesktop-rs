@@ -10,12 +10,29 @@ that way. Rows and pages scroll along. The focus is the window's own, so Tab and
 | `spatial/engine.rs` | which one is next |
 | `spatial/draw.rs` | `reach`, `reach_in`, `steer`, and `modal`, which keeps the focus in a dialog |
 | `spatial/input.rs` | the arrows, the gamepad's buttons, Ctrl+Tab, Ctrl+K, Ctrl+B and the menu key |
+| `spatial/keyboard.rs` | the keyboard on screen, which the gamepad types with |
 | `spatial/hints.rs` | the bar with the buttons of each page, while a gamepad is used |
 
 - A new button takes `.reach(cx)` instead of `.tab_index(0)`, once. A dialog is passed through `modal(…)`.
 - The pointer hides while the arrows lead, and the ring shows only then.
 - In Settings, up and down do not choose another category on the way, unlike the release.
 - Sounds of moving, choosing and going back are the release's (`controller_sound.rs`), and can be turned off.
+
+## The keyboard on screen
+
+A on a text field opens it, and so does Y, which leads to the search. It is drawn in the page and never has the focus:
+the field keeps that, and the gamepad's buttons go to the keyboard while it is open. So it does not depend on the touch
+keyboard of Windows. The idea and the buttons are those of NuvioDeck's `InAppOsk.kt` (GPL-3.0).
+
+| Button | Does |
+| --- | --- |
+| A, B | types the chosen key, closes the keyboard |
+| X, Y | deletes a letter, types a space |
+| LB, RB | move the caret |
+| LT, left stick pressed | symbols, capitals (once, locked, off) |
+| Menu | searches or sends; in other fields it only closes the keyboard |
+
+Passwords, PINs and keys still need a real keyboard. A press on a real keyboard closes the one on screen.
 
 ## The gamepad
 

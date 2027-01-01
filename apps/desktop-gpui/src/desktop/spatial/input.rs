@@ -29,6 +29,8 @@ pub(in crate::desktop) enum Pad {
     /// The Menu button.
     Navigation,
     Scroll(f32, f32),
+    /// The left stick pressed in, for the keyboard on screen.
+    Shift,
 }
 
 const TABS: [Section; 4] = [
@@ -58,7 +60,7 @@ fn shortcut(event: &KeyDownEvent, writing: bool, mac: bool) -> Option<Pad> {
     (menu && !writing).then_some(Pad::Menu)
 }
 
-fn press(key: &'static str, window: &mut Window, cx: &mut App) -> bool {
+pub(super) fn press(key: &'static str, window: &mut Window, cx: &mut App) -> bool {
     let keystroke = Keystroke::parse(key).expect("a fixed key");
     let handled = window.dispatch_keystroke(keystroke.clone(), cx);
     // Buttons answer to the release of a key.
@@ -184,7 +186,7 @@ impl Player {
                 spatial.analog(x, y, window);
                 true
             }
-            Pad::Move(_) | Pad::Accept | Pad::Back | Pad::Menu => false,
+            Pad::Move(_) | Pad::Accept | Pad::Back | Pad::Menu | Pad::Shift => false,
         }
     }
 
@@ -200,8 +202,12 @@ impl Player {
         if !window.is_window_active() || self.commands.is_some() || self.desktop.is_none() {
             return false;
         }
-        if pad == Pad::Accept && self.writes(window) {
+        let keyboard = self.app().has_keyboard();
+        if pad == Pad::Accept && !keyboard && self.writes(window) && !self.app().can_show_keyboard() {
             // The field keeps what is written in it.
+            return false;
+        }
+        if pad == Pad::Shift && !keyboard {
             return false;
         }
         let entity = cx.entity();
@@ -221,9 +227,17 @@ impl Player {
     }
 }
 
+fn on_desktop(player: &gpui::Entity<Player>, cx: &mut App, ask: impl FnOnce(&mut Desktop) -> bool) -> bool {
+    player.update(cx, |v, _| v.desktop.as_mut().is_some_and(ask))
+}
+
 fn run(pad: Pad, player: &gpui::Entity<Player>, spatial: &Spatial, window: &mut Window, cx: &mut App) {
     let woke = spatial.wake_pad();
     window.refresh();
+    if on_desktop(player, cx, |a| a.has_keyboard()) {
+        player.update(cx, |v, cx| v.keyboard_pad(pad, window, cx));
+        return;
+    }
     match pad {
         Pad::Move(way) => {
             if woke {
@@ -240,7 +254,14 @@ fn run(pad: Pad, player: &gpui::Entity<Player>, spatial: &Spatial, window: &mut 
         }
         Pad::Accept => {
             play(Sound::Select, cx);
-            press("enter", window, cx);
+            let writes = player.read(cx).writes(window);
+            if !writes {
+                press("enter", window, cx);
+            }
+            // On a text field, or on what leads to one.
+            if on_desktop(player, cx, Desktop::show_keyboard) {
+                window.refresh();
+            }
         }
         Pad::Back => {
             play(Sound::Back, cx);
@@ -277,7 +298,9 @@ fn run(pad: Pad, player: &gpui::Entity<Player>, spatial: &Spatial, window: &mut 
         }
         _ => {
             player.update(cx, |v, cx| {
-                v.press_pad(pad, window, cx);
+                if v.press_pad(pad, window, cx) && pad == Pad::Search {
+                    v.app().show_keyboard();
+                }
                 cx.notify();
             });
         }

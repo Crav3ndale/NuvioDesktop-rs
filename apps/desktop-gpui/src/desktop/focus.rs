@@ -54,6 +54,9 @@ impl Inputs {
                 }
             }));
             listeners.push(cx.on_blur(&handle, window, move |v, window, cx| {
+                if let Some(a) = v.desktop.as_mut() {
+                    a.keyboard.left(field);
+                }
                 if let Some(a) = v.desktop.as_mut()
                     && a.fields.focus == Some(field)
                 {

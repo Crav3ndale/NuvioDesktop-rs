@@ -105,7 +105,8 @@ fn shell_input(event: &ControllerEvent) -> Option<Pad> {
             XboxButton::DPadDown => Pad::Move(Direction::Down),
             XboxButton::DPadLeft => Pad::Move(Direction::Left),
             XboxButton::DPadRight => Pad::Move(Direction::Right),
-            XboxButton::LS | XboxButton::RS => return None,
+            XboxButton::LS => Pad::Shift,
+            XboxButton::RS => return None,
         },
         _ => return None,
     })

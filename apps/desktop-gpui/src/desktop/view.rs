@@ -600,6 +600,7 @@ pub fn render(v: &mut Player, window: &mut Window, cx: &mut Context<Player>) -> 
         .children(super::toast::busy(a))
         .children(super::toast::overlay(a))
         .children(super::spatial::hints::toolbar(a, cx))
+        .children(super::spatial::keyboard::overlay(a, window, cx))
         .child(a.wheel.area(&a.spatial))
         .child(a.spatial.finish())
 }
