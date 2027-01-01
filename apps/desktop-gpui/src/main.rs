@@ -32,6 +32,7 @@ mod services;
 #[cfg(target_os = "linux")]
 mod shared_video;
 mod shortcuts;
+mod start_fullscreen;
 mod title_bar;
 mod ui_scale;
 mod video_surface;
@@ -100,6 +101,9 @@ fn main() -> std::process::ExitCode {
     let failed = std::sync::Arc::new(StartupStatus::default());
     let opening_failed = failed.clone();
     ui_scale::load();
+    if matches!(launch, launch::Launch::App(_)) {
+        start_fullscreen::load();
+    }
     let app = ui_scale::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| {
         if let Some(link) = urls.iter().rev().take(32).find_map(|u| launch::app_link(u)) {
@@ -274,7 +278,10 @@ where
         WindowOptions {
             show: !launching,
             focus: !launching,
-            window_bounds: Some(bounds),
+            window_bounds: Some(start_fullscreen::opening(
+                bounds,
+                launching && start_fullscreen::is_on(),
+            )),
             window_min_size: Some(min_size),
             display_id,
             app_id: Some(APP_ID.into()),
