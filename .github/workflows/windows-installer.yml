@@ -1,4 +1,4 @@
-# Only for this branch of this fork: a portable copy to try the on-screen keyboard with.
+# Only for this branch of this fork: a portable copy to try the on-screen keyboard and opening in fullscreen with.
 # It has a local profile and no Nuvio sign-in, which the project keeps to its own builds,
 # and its data folder is its own. Not part of the pull request.
 name: Build Windows
@@ -36,10 +36,10 @@ jobs:
         run: |
           python -B apps/desktop-gpui/tools/package-native/stage_windows_runtime.py --output (Join-Path $env:RUNNER_TEMP 'runtime')
           if ($LASTEXITCODE -ne 0) { throw 'The player files could not be collected.' }
-      - name: Test the keyboard on Windows
+      - name: Test both on Windows
         working-directory: apps/desktop-gpui
         run: |
-          cargo test --locked --bin nuvio-gpui -- keyboard
+          cargo test --locked --bin nuvio-gpui -- keyboard start_fullscreen
           if ($LASTEXITCODE -ne 0) { throw 'The tests failed.' }
       - name: Build the program
         working-directory: apps/desktop-gpui
@@ -66,3 +66,38 @@ jobs:
           path: ${{ runner.temp }}/portable
           if-no-files-found: error
           retention-days: 7
+      - name: Open the app with the fullscreen setting off and on
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class Win {
+            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out Rect r);
+            [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr w, int i);
+            [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+          }
+          '@
+          $exe = Join-Path $env:RUNNER_TEMP 'portable\Nuvio-rs keyboard test\Nuvio-rs-keyboard-test.exe'
+          $data = Join-Path $env:APPDATA 'Nuvio-rs-keyboard-test'
+          $null = New-Item -ItemType Directory -Force -Path $data
+          $wide = [Win]::GetSystemMetrics(0); $high = [Win]::GetSystemMetrics(1)
+          foreach ($on in $false, $true) {
+            Set-Content (Join-Path $data 'nuvio_gpui_start_fullscreen.properties') "start_fullscreen=$("$on".ToLower())"
+            $app = Start-Process $exe -PassThru
+            for ($n = 0; $n -lt 60; $n++) {
+              Start-Sleep 1; $app.Refresh()
+              if ($app.HasExited) { throw "The app ended with $($app.ExitCode)." }
+              if ($app.MainWindowHandle -ne 0) { break }
+            }
+            if ($app.MainWindowHandle -eq 0) { throw 'No window came up.' }
+            Start-Sleep 4; $app.Refresh()
+            $r = New-Object Win+Rect
+            $null = [Win]::GetWindowRect($app.MainWindowHandle, [ref]$r)
+            $caption = ([Win]::GetWindowLong($app.MainWindowHandle, -16) -band 0xC00000) -ne 0
+            $full = !$caption -and $r.L -eq 0 -and $r.T -eq 0 -and $r.R -eq $wide -and $r.B -eq $high
+            Write-Host "setting=$on window=$($r.L),$($r.T),$($r.R),$($r.B) screen=${wide}x$high caption=$caption fullscreen=$full"
+            Stop-Process -Id $app.Id -Force; $app.WaitForExit()
+            if ($full -ne $on) { throw 'The window did not open as it was set.' }
+          }
