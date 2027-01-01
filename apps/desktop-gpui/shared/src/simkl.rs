@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use nuvio_trackers::mdblist::http::{system_now, tokio_sleep};
-use nuvio_trackers::simkl::api::system_jitter;
+use nuvio_trackers::simkl::api::{SimklApiRequest, SimklHttpMethod, system_jitter};
 use nuvio_trackers::simkl::rewatch::RewatchConsent;
 use nuvio_trackers::simkl::sync::RewatchSettings;
 use nuvio_trackers::simkl::sync::SimklApiSyncRemote;
@@ -447,6 +447,14 @@ pub(crate) fn related_client(api: &ApiState) -> SimklApiClient<SimklNetworkEngin
     )
 }
 
+/// The title of a foreign ID. With a new client ID, Simkl answers this only to a user who is signed in.
+pub(crate) fn search_request(api: &ApiState, id: (String, String)) -> SimklApiRequest {
+    let mut request = SimklApiRequest::new(SimklHttpMethod::Get, "/search/id");
+    request.requires_authentication = is_connected(api);
+    request.query = vec![id];
+    request
+}
+
 /// `SimklAuthRepository.isAuthenticated` for the active profile.
 pub(crate) fn is_connected(api: &ApiState) -> bool {
     let shell_configured = !config().client_id.trim().is_empty();
@@ -534,7 +542,10 @@ pub fn simkl_disconnect(app: AppHandle, state: ActiveApi) -> SimklCardState {
     let shell = app.state::<SimklShell>();
     let bound = shell.bound(&app, &state.shared());
     shell.stop_polling();
-    bound.auth.disconnect();
+    if let Some(token) = bound.auth.disconnect() {
+        let bound = bound.clone();
+        tauri::async_runtime::spawn(async move { bound.auth.revoke(&bound.api, &token).await });
+    }
     bound.consent().clear();
     bound.sync.clear_local_state();
     card_state(&bound)

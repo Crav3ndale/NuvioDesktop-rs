@@ -166,10 +166,7 @@ async fn simkl(
         })
         .or_else(|| simkl_param(id))?;
     let client = crate::simkl::related_client(api);
-    let get = async |path: String, query: Vec<(String, String)>| -> Option<Value> {
-        let mut request = SimklApiRequest::new(SimklHttpMethod::Get, path);
-        request.requires_authentication = false;
-        request.query = query;
+    let get = async |request: SimklApiRequest| -> Option<Value> {
         let result = client.execute(&request).await.ok()?;
         if !(200..300).contains(&result.status) {
             return None;
@@ -180,9 +177,11 @@ async fn simkl(
     if let Some(items) = api.related.get(&key) {
         return Some(items);
     }
-    let search = get("/search/id".into(), vec![param]).await?;
+    let search = get(crate::simkl::search_request(api, param)).await?;
     let path = simkl_target(&search, hint)?;
-    let detail = get(path, vec![]).await?;
+    let mut request = SimklApiRequest::new(SimklHttpMethod::Get, path);
+    request.requires_authentication = false;
+    let detail = get(request).await?;
     Some(api.related.store(key, simkl_items(&detail, preference)))
 }
 

@@ -359,12 +359,45 @@ pub type SimklNowFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type SimklSleepFn = Arc<dyn Fn(i64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 pub type SimklJitterFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// What a sign-in through `/oauth2` renews its access token with, and the account it is of.
+#[derive(Clone)]
+pub struct SimklGrant {
+    pub refresh_token: String,
+    pub generation: u64,
+}
+
+/// An answer of `/oauth2/token`. The older sign-in gives the access token alone.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SimklTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: Option<i64>,
+    pub scope: Option<String>,
+}
+
+impl fmt::Debug for SimklTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SimklTokens")
+    }
+}
+
 /// The access token of the current account, and the 401 callback.
 pub trait SimklCredentialSource: Send + Sync {
     /// `authorizedAccessToken`.
     fn access_token(&self) -> Option<String>;
     /// `onUnauthorizedResponse`.
     fn on_unauthorized(&self);
+    /// What to renew the access token with, when it is about to end or was `rejected`.
+    fn grant(&self, _rejected: bool) -> Option<SimklGrant> {
+        None
+    }
+    /// Keeps the new access token. `false` when the account is another one by now.
+    fn renewed(&self, _grant: &SimklGrant, _tokens: SimklTokens) -> bool {
+        false
+    }
+    /// Simkl does not know the grant any more.
+    fn revoked(&self, _grant: &SimklGrant) {}
 }
 
 #[derive(Default)]
@@ -418,23 +451,101 @@ impl<E: SimklHttpEngine> SimklApiClient<E> {
         &self.config
     }
 
-    /// `execute`.
+    /// `execute`. A new access token ends the one before it, so only the request that holds `pacing`
+    /// renews it.
     pub async fn execute(&self, request: &SimklApiRequest) -> Result<SimklApiResponse, SimklApiError> {
         let mut pacing = self.pacing.lock().await;
-        let token = if request.requires_authentication {
-            Some(
-                self.credentials
-                    .access_token()
-                    .filter(|token| !token.trim().is_empty())
-                    .ok_or_else(|| SimklApiError::Api {
-                        status: Some(401),
-                        error_code: Some("authentication_required".into()),
-                        message: "Simkl authentication is required".into(),
-                    })?,
-            )
-        } else {
-            None
+        if !request.requires_authentication {
+            return self.run(&mut pacing, request, None).await;
+        }
+        if let Some(grant) = self.credentials.grant(false)
+            && let Err(SimklApiError::Cancelled) = self.renew(&mut pacing, grant).await
+        {
+            return Err(SimklApiError::Cancelled);
+        }
+        let rejected = |result: &Result<SimklApiResponse, SimklApiError>| {
+            result.as_ref().is_err_and(|error| error.status() == Some(401))
         };
+        let result = self.run(&mut pacing, request, Some(self.token()?)).await;
+        if !rejected(&result) {
+            return result;
+        }
+        let Some(grant) = self.credentials.grant(true) else {
+            self.credentials.on_unauthorized();
+            return result;
+        };
+        self.renew(&mut pacing, grant).await?;
+        let result = self.run(&mut pacing, request, Some(self.token()?)).await;
+        if rejected(&result) {
+            self.credentials.on_unauthorized();
+        }
+        result
+    }
+
+    fn token(&self) -> Result<String, SimklApiError> {
+        let token = self.credentials.access_token();
+        token
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| SimklApiError::Api {
+                status: Some(401),
+                error_code: Some("authentication_required".into()),
+                message: "Simkl authentication is required".into(),
+            })
+    }
+
+    async fn renew(&self, pacing: &mut Pacing, grant: SimklGrant) -> Result<(), SimklApiError> {
+        let fields = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", grant.refresh_token.as_str()),
+        ];
+        let request = self.oauth2("token", &fields);
+        match self.run(pacing, &request, None).await {
+            Ok(response) => {
+                let tokens = serde_json::from_str::<SimklTokens>(&response.body).ok();
+                let tokens = tokens.filter(|tokens| !tokens.access_token.trim().is_empty());
+                let tokens = tokens.ok_or_else(|| SimklApiError::Api {
+                    status: None,
+                    error_code: None,
+                    message: "Simkl gave no access token".into(),
+                })?;
+                if self.credentials.renewed(&grant, tokens) {
+                    Ok(())
+                } else {
+                    Err(SimklApiError::Cancelled)
+                }
+            }
+            Err(error) => {
+                // Anything else can pass, and the sign-in stays.
+                if error.status() == Some(401) || error.error_code() == Some("invalid_grant") {
+                    self.credentials.revoked(&grant);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// A request of the sign-in (`/oauth2/device`, `/oauth2/token`, `/oauth2/revoke`), sent once.
+    pub(super) fn oauth2(&self, path: &str, fields: &[(&str, &str)]) -> SimklApiRequest {
+        let mut body = serde_json::Map::new();
+        for (name, value) in fields
+            .iter()
+            .chain(&[("client_id", self.config.client_id.as_str())])
+        {
+            body.insert((*name).into(), (*value).into());
+        }
+        let mut request = SimklApiRequest::new(SimklHttpMethod::Post, format!("/oauth2/{path}"));
+        request.body = serde_json::Value::Object(body).to_string();
+        request.requires_authentication = false;
+        request.retry_policy = SimklRetryPolicy::Never;
+        request
+    }
+
+    async fn run(
+        &self,
+        pacing: &mut Pacing,
+        request: &SimklApiRequest,
+        token: Option<String>,
+    ) -> Result<SimklApiResponse, SimklApiError> {
         let max_attempts = match request.retry_policy {
             SimklRetryPolicy::TransientFailures | SimklRetryPolicy::SyncWrite => MAX_ATTEMPTS,
             SimklRetryPolicy::Never => 1,
@@ -447,12 +558,12 @@ impl<E: SimklHttpEngine> SimklApiClient<E> {
         );
         let mut sync_write_lock_retried = false;
         for attempt in 0..max_attempts {
-            self.await_rate_limit(&pacing, request.method).await;
+            self.await_rate_limit(pacing, request.method).await;
             let result = self
                 .engine
                 .execute(request.method.as_str(), &url, &headers, &request.body)
                 .await;
-            self.record_rate_limit_completion(&mut pacing, request.method);
+            self.record_rate_limit_completion(pacing, request.method);
             let response = match result {
                 Ok(response) => response,
                 Err(_) => {
@@ -489,13 +600,9 @@ impl<E: SimklHttpEngine> SimklApiClient<E> {
             match classify_simkl_response(response.status, request.scrobble_stop_conflict_is_success) {
                 SimklResponseAction::Success => return Ok(to_api_response(response, false)),
                 SimklResponseAction::SoftSuccess => return Ok(to_api_response(response, true)),
-                SimklResponseAction::Reauthenticate => {
-                    if request.requires_authentication {
-                        self.credentials.on_unauthorized();
-                    }
+                SimklResponseAction::Reauthenticate | SimklResponseAction::Fail => {
                     return Err(api_error(&response));
                 }
-                SimklResponseAction::Fail => return Err(api_error(&response)),
                 SimklResponseAction::Retry => {
                     // The spent daily allowance is not a burst that clears in a second.
                     if attempt == max_attempts - 1 || is_daily_quota_exceeded(&response) {
