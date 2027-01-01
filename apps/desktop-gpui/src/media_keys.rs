@@ -86,20 +86,17 @@ impl Player {
     }
 
     fn media_key(&mut self, key: Key, cx: &mut Context<Self>) {
-        if let Some(command) = command(key, self.output.playback.ended) {
-            self.send(command);
-            cx.notify();
-        }
+        self.send(command(key));
+        cx.notify();
     }
 }
 
-fn command(key: Key, ended: bool) -> Option<Command> {
+/// The player knows whether the video ended. Here that is known late, and a second key could come before.
+fn command(key: Key) -> Command {
     match key {
-        Key::PlayPause => Some(Command::Toggle),
-        // From the start again.
-        Key::Play if ended => Some(Command::Toggle),
-        Key::Play => Some(Command::SetPaused(false)),
-        Key::Pause => (!ended).then_some(Command::SetPaused(true)),
+        Key::PlayPause => Command::Toggle,
+        Key::Play => Command::Resume,
+        Key::Pause => Command::SetPaused(true),
     }
 }
 
@@ -283,18 +280,10 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn keys_ask_for_a_state_and_play_starts_an_ended_video_again() {
-        assert!(matches!(
-            command(Key::Play, false),
-            Some(Command::SetPaused(false))
-        ));
-        assert!(matches!(
-            command(Key::Pause, false),
-            Some(Command::SetPaused(true))
-        ));
-        assert!(matches!(command(Key::PlayPause, false), Some(Command::Toggle)));
-        assert!(matches!(command(Key::Play, true), Some(Command::Toggle)));
-        assert!(command(Key::Pause, true).is_none());
+    fn keys_ask_for_a_state_and_only_one_changes_it() {
+        assert!(matches!(command(Key::Play), Command::Resume));
+        assert!(matches!(command(Key::Pause), Command::SetPaused(true)));
+        assert!(matches!(command(Key::PlayPause), Command::Toggle));
     }
 
     /// Two ends of a socket, so that no desktop sees the test.
