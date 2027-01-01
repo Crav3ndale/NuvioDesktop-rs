@@ -76,6 +76,16 @@ impl DebridDeviceAuthUiState {
         }
     }
 
+    /// The account cannot be kept, and `why`.
+    fn not_kept(provider_id: &str, why: &str) -> Self {
+        Self {
+            is_starting: false,
+            status_message: Some(why.into()),
+            status_is_error: true,
+            ..Self::starting(provider_id)
+        }
+    }
+
     fn with_session(mut self, session: Option<&DebridDeviceAuthorization>) -> Self {
         self.user_code = session.map(|session| session.user_code.clone());
         self.verification_url = session.map(|session| session.verification_url.clone());
@@ -187,21 +197,35 @@ impl DebridShell {
 }
 
 /// `DebridSettingsStorage` over the active profile's settings.
-struct ProfileStore<'a>(&'a ApiState);
+struct ProfileStore<'a> {
+    api: &'a ApiState,
+    /// Why the first value that was not saved was not.
+    failed: std::cell::RefCell<Option<String>>,
+}
+
+impl<'a> ProfileStore<'a> {
+    fn new(api: &'a ApiState) -> Self {
+        Self {
+            api,
+            failed: Default::default(),
+        }
+    }
+}
 
 impl DebridSettingsStore for ProfileStore<'_> {
     fn get(&self, key: &str) -> Option<String> {
-        self.0.get_setting(key).ok().flatten()
+        self.api.get_setting(key).ok().flatten()
     }
 
     fn set(&self, key: &str, value: &str) {
-        if let Err(error) = self.0.set_setting(key, value) {
+        if let Err(error) = self.api.set_setting(key, value) {
             log::warn!("debrid setting {key} not saved: {error}");
+            self.failed.borrow_mut().get_or_insert(error.to_string());
         }
     }
 
     fn remove(&self, key: &str) {
-        if let Err(error) = self.0.remove_setting(key) {
+        if let Err(error) = self.api.remove_setting(key) {
             log::warn!("debrid setting {key} not removed: {error}");
         }
     }
@@ -209,7 +233,7 @@ impl DebridSettingsStore for ProfileStore<'_> {
 
 /// `DebridSettingsRepository.snapshot()` for the active profile.
 pub fn load_settings(api: &ApiState) -> DebridSettings {
-    DebridSettingsRepository::load(&ProfileStore(api)).into_settings()
+    DebridSettingsRepository::load(&ProfileStore::new(api)).into_settings()
 }
 
 /// A visible provider as the settings screen shows it; the key itself stays in the backend.
@@ -366,10 +390,13 @@ fn apply_change(
     debrid: &DebridShell,
     credentials: bool,
     change: impl FnOnce(&mut DebridSettingsRepository<'_>) -> bool,
-) -> DebridSettingsView {
-    let store = ProfileStore(api);
+) -> Result<DebridSettingsView, String> {
+    let store = ProfileStore::new(api);
     let mut repository = DebridSettingsRepository::load(&store);
     let changed = change(&mut repository);
+    if let Some(error) = store.failed.take() {
+        return Err(error);
+    }
     let view = DebridSettingsView::from(repository.settings());
     if changed {
         let cloud = app.state::<CloudSync>();
@@ -381,7 +408,7 @@ fn apply_change(
         let auth = lock(&debrid.device_auth).clone();
         DebridShell::emit_changed(app, &view, auth.as_ref());
     }
-    view
+    Ok(view)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -398,43 +425,33 @@ pub async fn debrid_settings_update(
     debrid: tauri::State<'_, DebridShell>,
     change: DebridSettingsChange,
 ) -> Result<DebridSettingsView, String> {
-    Ok(apply_change(
-        &app,
-        &api,
-        &debrid,
-        false,
-        |repository| match change {
-            DebridSettingsChange::Enabled { value } => repository.set_enabled(value),
-            DebridSettingsChange::CloudLibraryEnabled { value } => {
-                repository.set_cloud_library_enabled(value)
-            }
-            DebridSettingsChange::PreferredResolverProviderId { value } => {
-                repository.set_preferred_resolver_provider_id(&value)
-            }
-            DebridSettingsChange::InstantPlaybackPreparationLimit { value } => {
-                repository.set_instant_playback_preparation_limit(value)
-            }
-            DebridSettingsChange::StreamPreferences { value } => repository.set_stream_preferences(&value),
-            DebridSettingsChange::StreamNameTemplate { value } => repository.set_stream_name_template(&value),
-            DebridSettingsChange::StreamDescriptionTemplate { value } => {
-                repository.set_stream_description_template(&value)
-            }
-            DebridSettingsChange::ResetStreamTemplates => {
-                repository.reset_stream_templates();
-                true
-            }
-            DebridSettingsChange::DetailedStreamTemplates => {
-                repository.set_stream_templates(
-                    formatter_defaults::DETAILED_NAME_TEMPLATE,
-                    formatter_defaults::DETAILED_DESCRIPTION_TEMPLATE,
-                );
-                true
-            }
-            DebridSettingsChange::FormatServerResults { value } => {
-                repository.set_format_server_results(value)
-            }
-        },
-    ))
+    apply_change(&app, &api, &debrid, false, |repository| match change {
+        DebridSettingsChange::Enabled { value } => repository.set_enabled(value),
+        DebridSettingsChange::CloudLibraryEnabled { value } => repository.set_cloud_library_enabled(value),
+        DebridSettingsChange::PreferredResolverProviderId { value } => {
+            repository.set_preferred_resolver_provider_id(&value)
+        }
+        DebridSettingsChange::InstantPlaybackPreparationLimit { value } => {
+            repository.set_instant_playback_preparation_limit(value)
+        }
+        DebridSettingsChange::StreamPreferences { value } => repository.set_stream_preferences(&value),
+        DebridSettingsChange::StreamNameTemplate { value } => repository.set_stream_name_template(&value),
+        DebridSettingsChange::StreamDescriptionTemplate { value } => {
+            repository.set_stream_description_template(&value)
+        }
+        DebridSettingsChange::ResetStreamTemplates => {
+            repository.reset_stream_templates();
+            true
+        }
+        DebridSettingsChange::DetailedStreamTemplates => {
+            repository.set_stream_templates(
+                formatter_defaults::DETAILED_NAME_TEMPLATE,
+                formatter_defaults::DETAILED_DESCRIPTION_TEMPLATE,
+            );
+            true
+        }
+        DebridSettingsChange::FormatServerResults { value } => repository.set_format_server_results(value),
+    })
 }
 
 #[tauri::command]
@@ -451,7 +468,7 @@ pub async fn debrid_settings_get(
 
 /// `loadPendingDeviceAuthorization`: the saved session when it is this provider's.
 fn load_pending(api: &ApiState, provider_id: &str) -> Option<DebridDeviceAuthorization> {
-    let store = ProfileStore(api);
+    let store = ProfileStore::new(api);
     let repository = DebridSettingsRepository::load(&store);
     repository
         .pending_device_authorization(provider_id)
@@ -462,7 +479,7 @@ fn load_pending(api: &ApiState, provider_id: &str) -> Option<DebridDeviceAuthori
 }
 
 fn with_repository(api: &ApiState, action: impl FnOnce(&DebridSettingsRepository<'_>)) {
-    let store = ProfileStore(api);
+    let store = ProfileStore::new(api);
     action(&DebridSettingsRepository::load(&store));
 }
 
@@ -489,6 +506,13 @@ pub async fn debrid_device_auth_open(
         with_repository(&api, |repository| {
             repository.clear_pending_device_authorization(&provider_id)
         });
+    }
+    if !api.database().keeps_secrets() {
+        // The user would sign in for nothing.
+        let why = nuvio_storage::StorageError::SecretsUnavailable.to_string();
+        let state = DebridDeviceAuthUiState::not_kept(&provider_id, &why);
+        debrid.publish_auth(&app, &api, Some(state.clone()));
+        return Ok(Some(state));
     }
     debrid.publish_auth(&app, &api, Some(DebridDeviceAuthUiState::starting(&provider_id)));
 
@@ -591,9 +615,13 @@ fn spawn_device_auth_poll(app: AppHandle, generation: u64, session: DebridDevice
                         connected: true,
                         ..base.clone()
                     });
-                    apply_change(&app, &api, &debrid, true, |repository| {
+                    let kept = apply_change(&app, &api, &debrid, true, |repository| {
                         repository.set_provider_api_key(&provider_id, &token)
                     });
+                    if let Err(why) = kept {
+                        let state = DebridDeviceAuthUiState::not_kept(&provider_id, &why);
+                        debrid.publish_auth(&app, &api, Some(state));
+                    }
                     return;
                 }
                 DebridDeviceAuthorizationTokenResult::Pending => {
@@ -653,9 +681,9 @@ pub fn debrid_disconnect(
     with_repository(&api, |repository| {
         repository.clear_pending_device_authorization(&provider_id)
     });
-    Ok(apply_change(&app, &api, &debrid, true, |repository| {
+    apply_change(&app, &api, &debrid, true, |repository| {
         repository.set_provider_api_key(&provider_id, "")
-    }))
+    })
 }
 
 /// `DebridApiKeyDialog`: validates an API-key provider credential, then stores/clears it.
@@ -678,9 +706,9 @@ pub async fn debrid_set_api_key(
     if !normalized.is_empty() && !debrid.apis().validate_provider(&provider_id, &normalized).await {
         return Err("invalid_api_key".into());
     }
-    Ok(apply_change(&app, &api, &debrid, true, |repository| {
+    apply_change(&app, &api, &debrid, true, |repository| {
         repository.set_provider_api_key(&provider_id, &normalized)
-    }))
+    })
 }
 
 /// A stream click through `DirectDebridPlaybackResolver`: `null` when the resolver does not apply

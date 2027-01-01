@@ -348,9 +348,10 @@ impl Player {
                     Ok(()) => {
                         v.drop_setting_dialog(cx);
                     }
-                    Err(_) => {
-                        let why = say(cx, "settings_debrid_key_invalid").to_owned();
-                        v.app().native_settings.text_error = why;
+                    Err(why) => {
+                        let invalid = why == "invalid_api_key";
+                        let invalid = invalid.then(|| say(cx, "settings_debrid_key_invalid").to_owned());
+                        v.app().native_settings.text_error = invalid.unwrap_or(why);
                     }
                 }
             },

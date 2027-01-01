@@ -205,3 +205,30 @@ impl Data {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuvio_engines::debrid::TORBOX_ID;
+    use nuvio_storage::{Database, secrets::SecretProtection};
+
+    /// A Linux desktop without a keyring. The page used to close as if the account were there.
+    #[tokio::test]
+    async fn an_account_that_cannot_be_kept_says_so_before_the_user_signs_in() {
+        let locked = SecretProtection::required(None);
+        let db = Arc::new(Database::open_in_memory_with_protection(locked).unwrap());
+        let data = crate::services::library::test_profile_data(db, 1).unwrap();
+        data.begin_debrid_sign_in(TORBOX_ID.into(), false).await.unwrap();
+        let shown = data.debrid_accounts();
+        let sign_in = shown.sign_in.unwrap();
+        assert!(sign_in.status_is_error && !sign_in.connected && !sign_in.is_starting);
+        assert!(sign_in.status_message.unwrap().contains("credential store"));
+        // Nothing to open, so the dialog offers to try again.
+        assert!(sign_in.user_code.is_none());
+        assert!(shown.view.providers.iter().all(|provider| !provider.connected));
+        // What is not secret is still saved.
+        let change = Change::FormatServerResults { value: true };
+        data.change_debrid(change).await.unwrap();
+        assert!(data.debrid_accounts().view.format_server_results);
+    }
+}
