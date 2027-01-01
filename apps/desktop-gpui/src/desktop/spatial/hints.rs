@@ -9,11 +9,16 @@ use gpui::{
 const SLIDE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Glyph {
+pub(super) enum Glyph {
+    A,
     B,
     X,
     Y,
     Bumpers,
+    LeftBumper,
+    RightBumper,
+    Trigger,
+    Stick,
     Menu,
 }
 type Hint = (Glyph, String);
@@ -104,8 +109,9 @@ fn bumper(name: &'static str) -> Div {
         .font_weight(FontWeight::EXTRA_BOLD)
         .child(name)
 }
-fn glyph(glyph: Glyph) -> Div {
+pub(super) fn glyph(glyph: Glyph) -> Div {
     match glyph {
+        Glyph::A => round(0x34c759).child("A"),
         Glyph::B => round(0xff3b30).child("B"),
         Glyph::X => round(0x2899ff).child("X"),
         Glyph::Y => round(0xffc800).child("Y"),
@@ -115,6 +121,10 @@ fn glyph(glyph: Glyph) -> Div {
             .gap(px(4.))
             .child(bumper("LB"))
             .child(bumper("RB")),
+        Glyph::LeftBumper => bumper("LB"),
+        Glyph::RightBumper => bumper("RB"),
+        Glyph::Trigger => bumper("LT"),
+        Glyph::Stick => bumper("LS"),
         Glyph::Menu => round(0xffffff).child(
             canvas(
                 |_, _, _| (),
@@ -136,7 +146,8 @@ fn glyph(glyph: Glyph) -> Div {
 }
 
 pub(in crate::desktop) fn toolbar(a: &Desktop, cx: &App) -> Option<gpui::AnyElement> {
-    if !a.spatial.is_pad() {
+    // The keyboard on screen has the buttons on its keys.
+    if !a.spatial.is_pad() || a.has_keyboard() {
         return None;
     }
     let hints = hints(a, cx);

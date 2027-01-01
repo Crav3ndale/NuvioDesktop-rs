@@ -418,6 +418,8 @@ pub struct Desktop {
     input_focus: Option<gpui::FocusHandle>,
     input_handles: Option<focus::Inputs>,
     spatial: spatial::Spatial,
+    /// The keyboard on screen, for the gamepad.
+    keyboard: spatial::keyboard::Keyboard,
     wheel: wheel::Wheel,
     controller: Option<controller::Transport>,
     /// Enter or Space is down, and something on the page acted on it.
@@ -560,6 +562,7 @@ impl Desktop {
             input_focus: None,
             input_handles: None,
             spatial: Default::default(),
+            keyboard: Default::default(),
             wheel: Default::default(),
             controller: None,
             press_taken: false,
@@ -955,6 +958,14 @@ impl Player {
 
     fn desktop_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        // Whoever types on a real keyboard has no use for the one on screen.
+        if self.app().keyboard.close() {
+            cx.notify();
+            if key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if matches!(self.app().page, Page::EditProfile(_)) && self.profile_form_key(event, window, cx) {
             cx.stop_propagation();
             return;

@@ -19,6 +19,7 @@ mod draw;
 mod engine;
 pub(super) mod hints;
 mod input;
+pub(super) mod keyboard;
 pub(super) use draw::*;
 use engine::{Item, Rect, Strip};
 pub(super) use input::Pad;

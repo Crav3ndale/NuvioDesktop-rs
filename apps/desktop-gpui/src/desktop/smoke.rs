@@ -2794,6 +2794,138 @@ fn real_desktop_spatial_keyboard_and_controller() {
 
 #[test]
 #[ignore = "run tools/verify-desktop.sh with Vulkan/real fonts"]
+fn real_desktop_controller_types_on_the_screen_keyboard() {
+    use nuvio_controller::{ControllerDirection, ControllerEvent, XboxButton};
+    let base = PathBuf::from(std::env::var_os("NUVIO_APP_SMOKE_DIR").expect("Use verify-desktop.sh"));
+    let root = base.join("screen-keyboard");
+    std::fs::create_dir_all(&root).unwrap();
+    let host = Host::configured(&root, "", "").unwrap();
+    rt().block_on(host.select(1, "")).unwrap();
+    let mut app = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(crate::assets::Assets),
+        gpui_platform::current_headless_renderer,
+    );
+    app.update(|cx| crate::assets::load_fonts(cx));
+    let win = app
+        .open_window(size(px(1024.), px(576.)), move |w, cx| {
+            cx.new(|cx| {
+                let mut view = Player::new(w, cx);
+                view.start_host(move || Ok(host), cx);
+                view
+            })
+        })
+        .unwrap();
+    app.simulate_window_scale_factor_change(win.into(), 1.);
+    app.update_window(win.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    wait(&mut app, win, "Home", |v| {
+        v.desktop.as_ref().is_some_and(|a| {
+            a.data.is_some() && !a.loading && matches!(a.page, Page::Section(Section::Home))
+        })
+    });
+    let draw = |app: &mut HeadlessAppContext| {
+        for _ in 0..2 {
+            app.update_window(win.into(), |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+            app.run_until_parked();
+        }
+    };
+    let send = |app: &mut HeadlessAppContext, event| {
+        draw(app);
+        let taken = app
+            .update_window(win.into(), |root, w, cx| {
+                let player = root.downcast::<Player>().ok().unwrap();
+                player.update(cx, |v, cx| super::controller::inject_shell_event(v, event, w, cx))
+            })
+            .unwrap();
+        app.run_until_parked();
+        draw(app);
+        taken
+    };
+    let press = |app: &mut HeadlessAppContext, button| send(app, ControllerEvent::ButtonPressed { button });
+    let go = |app: &mut HeadlessAppContext, direction| {
+        let is_repeat = false;
+        assert!(send(app, ControllerEvent::Navigate { direction, is_repeat }));
+    };
+    let open = |app: &mut HeadlessAppContext| action(app, win, |v, _| v.app().has_keyboard());
+    let text = |app: &mut HeadlessAppContext| action(app, win, |v, _| v.app().fields.search.clone());
+
+    // Y leads to the search and opens it there.
+    assert!(!press(&mut app, XboxButton::LS), "nothing to shift");
+    assert!(press(&mut app, XboxButton::Y));
+    wait(&mut app, win, "Search", |v| {
+        matches!(v.desktop.as_ref().unwrap().page, Page::Section(Section::Search))
+    });
+    assert!(open(&mut app));
+
+    // "T" is chosen first; one to the left is "r".
+    press(&mut app, XboxButton::LS);
+    press(&mut app, XboxButton::A);
+    go(&mut app, ControllerDirection::Left);
+    press(&mut app, XboxButton::A);
+    press(&mut app, XboxButton::Y);
+    press(&mut app, XboxButton::A);
+    assert_eq!(text(&mut app), "Tr r");
+    // The caret goes back over "r", and the space before it goes.
+    press(&mut app, XboxButton::LB);
+    press(&mut app, XboxButton::X);
+    assert_eq!(text(&mut app), "Trr");
+    press(&mut app, XboxButton::RB);
+    press(&mut app, XboxButton::LT);
+    press(&mut app, XboxButton::A);
+    assert_eq!(text(&mut app), "Trr+");
+    press(&mut app, XboxButton::LT);
+    press(&mut app, XboxButton::X);
+    app.advance_clock(Duration::from_secs(1));
+    draw(&mut app);
+    shot(&mut app, win, &base, "screen-keyboard-native");
+
+    // B closes it and stays in the field, where A opens it again, every time.
+    for _ in 0..3 {
+        assert!(press(&mut app, XboxButton::B));
+        assert!(!open(&mut app));
+        assert!(action(&mut app, win, |v, _| v.app().fields.focus == Some(Field::Search)));
+        assert!(press(&mut app, XboxButton::A));
+        assert!(open(&mut app));
+    }
+    assert_eq!(text(&mut app), "Trr");
+
+    // X clears the search once the keyboard is closed, and no name of a key is written.
+    press(&mut app, XboxButton::B);
+    press(&mut app, XboxButton::X);
+    assert_eq!(text(&mut app), "");
+    assert!(!open(&mut app));
+    press(&mut app, XboxButton::X);
+    assert_eq!(text(&mut app), "");
+    press(&mut app, XboxButton::A);
+    press(&mut app, XboxButton::A);
+    press(&mut app, XboxButton::A);
+    assert_eq!(text(&mut app), "tt");
+
+    // A key of a real keyboard puts it away and still does its work.
+    app.update_window(win.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+        w.dispatch_keystroke(gpui::Keystroke::parse("backspace").unwrap(), cx);
+    })
+    .unwrap();
+    app.run_until_parked();
+    assert!(!open(&mut app));
+    assert_eq!(text(&mut app), "t");
+
+    // The Menu button searches.
+    press(&mut app, XboxButton::A);
+    assert!(open(&mut app));
+    press(&mut app, XboxButton::Menu);
+    assert!(!open(&mut app));
+    assert_eq!(text(&mut app), "t");
+}
+
+#[test]
+#[ignore = "run tools/verify-desktop.sh with Vulkan/real fonts"]
 fn real_desktop_topbar_breakpoints_and_scoped_navigation() {
     use nuvio_core::settings::{DesktopNavigationLayout, NavBarStyle};
     let base = PathBuf::from(std::env::var_os("NUVIO_APP_SMOKE_DIR").expect("Use verify-desktop.sh"));
