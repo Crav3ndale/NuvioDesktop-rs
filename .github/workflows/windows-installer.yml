@@ -1,54 +1,24 @@
+# Only for this branch of this fork: a portable copy to try the on-screen keyboard with.
+# It has a local profile and no Nuvio sign-in, which the project keeps to its own builds,
+# and its data folder is its own. Not part of the pull request.
 name: Build Windows
-# Standalone or called by the release workflow. Only the publisher can write releases.
 on:
-  workflow_call:
-    secrets:
-      TMDB_API_KEY: {required: false}
-    inputs:
-      output: {type: string, required: true}
-      profile: {type: string, required: true}
-      account: {type: boolean, required: true}
-      verify: {type: boolean, required: true}
   workflow_dispatch:
-    inputs:
-      output:
-        description: Files to keep for seven days
-        type: choice
-        options: [installer, executable, both]
-        default: installer
-        required: true
-      verify:
-        description: Check the window offline and decode generated media using MSYS2 mpv
-        type: boolean
-        default: false
-      account:
-        description: "Nuvio sign-in and configured public integrations (without it, a local profile only)"
-        type: boolean
-        default: true
-        required: true
-      profile:
-        description: "Choose dist for distribution or release for a faster build"
-        type: choice
-        options: [dist, release]
-        default: dist
-        required: true
+  push:
+    branches: [windows-test-build]
 permissions:
   contents: read
 concurrency:
-  group: windows-installer-${{ github.sha }}
-  cancel-in-progress: false
+  group: windows-test-build
+  cancel-in-progress: true
 jobs:
   build:
-    if: github.repository == 'haaihond/NuvioDesktop-rs' && github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 210
     env:
-      NUVIO_GPUI_RELEASE_PAGE: https://github.com/haaihond/NuvioDesktop-rs/releases
       CARGO_INCREMENTAL: '0'
       TARGET: x86_64-pc-windows-msvc
-      # `[profile.dist]` in apps/desktop-gpui/Cargo.toml has the settings the release is built with.
-      PROFILE_NAME: ${{ inputs.profile }}
-      PACKAGER: apps/desktop-gpui/tools/package-native
+      NUVIO_APP_NAME: Nuvio-rs-keyboard-test
     defaults:
       run:
         shell: pwsh
@@ -59,191 +29,40 @@ jobs:
       - name: Set up Rust
         shell: bash
         run: bash .github/scripts/setup-rust.sh
-      - name: Fetch locked crates and test the packaging tools
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw 'Expected native Windows MSVC' }
-          cargo fetch --locked --target $env:TARGET --manifest-path apps/desktop-gpui/Cargo.toml
-          python -B "$env:PACKAGER/test_package.py"
-          python -B "$env:PACKAGER/test_stage_windows_runtime.py"
-          python -B tools/official-account/test_config.py
-          $build = Join-Path $env:RUNNER_TEMP 'installer'
-          $null = New-Item -ItemType Directory -Path $build
-          "CARGO_TARGET_DIR=$(Join-Path $build 'target')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Use FXC and RC of the runner's Windows SDK
         run: ./.github/scripts/setup-windows-sdk.ps1
-      # Before the build, which takes most of the time: what cannot be fetched ends the run at once.
-      - name: Collect the pinned player library, engines and installer tool
-        if: inputs.output != 'executable'
+      # First, as it ends the run at once when something cannot be fetched.
+      - name: Collect the pinned player library and engines
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -B "$env:PACKAGER/stage_windows_runtime.py" --output (Join-Path $env:RUNNER_TEMP 'runtime')
+          python -B apps/desktop-gpui/tools/package-native/stage_windows_runtime.py --output (Join-Path $env:RUNNER_TEMP 'runtime')
+          if ($LASTEXITCODE -ne 0) { throw 'The player files could not be collected.' }
+      - name: Test the keyboard on Windows
+        working-directory: apps/desktop-gpui
+        run: |
+          cargo test --locked --bin nuvio-gpui -- keyboard
+          if ($LASTEXITCODE -ne 0) { throw 'The tests failed.' }
       - name: Build the program
         working-directory: apps/desktop-gpui
-        env:
-          WITH_ACCOUNT: ${{ inputs.account }}
-          TRAKT_CLIENT_ID: ${{ inputs.account && vars.TRAKT_CLIENT_ID || '' }}
-          TRAKT_REDIRECT_URI: ${{ inputs.account && vars.TRAKT_REDIRECT_URI || '' }}
-          SIMKL_CLIENT_ID: ${{ inputs.account && vars.SIMKL_CLIENT_ID || '' }}
-          MDBLIST_CLIENT_ID: ${{ inputs.account && vars.MDBLIST_CLIENT_ID || '' }}
-          PREMIUMIZE_CLIENT_ID: ${{ inputs.account && vars.PREMIUMIZE_CLIENT_ID || '' }}
-          IMDB_RATINGS_API_BASE_URL: ${{ inputs.account && vars.IMDB_RATINGS_API_BASE_URL || '' }}
-          TMDB_API_KEY: ${{ inputs.account && secrets.TMDB_API_KEY || '' }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          # Only use TMDB keys approved for distribution in the downloadable binary.
-          if ($env:WITH_ACCOUNT -eq 'true') {
-            python ../../tools/official-account/build-official-account.py $env:PROFILE_NAME
-            $built = Join-Path $env:RUNNER_TEMP 'official-account-artifact\nuvio-gpui-account-enabled.exe'
-          } else {
-            cargo build --frozen --timings --profile $env:PROFILE_NAME --target $env:TARGET --bin nuvio-gpui
-            $built = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET\$env:PROFILE_NAME\nuvio-gpui.exe"
-          }
+          cargo build --locked --release --target $env:TARGET --bin nuvio-gpui
           if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
-          $program = Join-Path $env:RUNNER_TEMP 'program'
-          $null = New-Item -ItemType Directory -Path $program
-          Copy-Item -LiteralPath $built -Destination (Join-Path $program 'Nuvio-rs.exe')
-      # What each crate took. It says where a cache of compiled crates would help, and how much.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: build-times-${{ inputs.profile }}-${{ github.sha }}
-          path: ${{ env.CARGO_TARGET_DIR }}/cargo-timings/cargo-timing.html
-          if-no-files-found: warn
-          retention-days: 7
-      - name: Verify native shaders and the window subsystem
-        id: program
+      - name: Put the portable folder together
         run: |
           $ErrorActionPreference = 'Stop'
-          $names = foreach ($m in @('quad','opaque_quad','shadow','path_tile','underline','monochrome_sprite','subpixel_sprite','polychrome_sprite')) { foreach ($s in @('vs','ps')) { "${m}_${s}.cso" } }
-          $dirs = @(Get-ChildItem $env:CARGO_TARGET_DIR -Recurse -File -Filter 'opaque_quad_ps.cso' | Where-Object { $_.FullName -match 'gpui_renderer_d3d11' } | Select-Object -ExpandProperty DirectoryName -Unique)
-          if ($dirs.Count -ne 1) { throw "Expected one renderer shader directory, found $($dirs.Count)" }
-          foreach ($n in $names) {
-            $bytes = [IO.File]::ReadAllBytes((Join-Path $dirs[0] $n))
-            if ($bytes.Length -lt 32 -or [Text.Encoding]::ASCII.GetString($bytes,0,4) -ne 'DXBC') { throw "Invalid shader $n" }
-          }
-          $bin = Join-Path $env:RUNNER_TEMP 'program\Nuvio-rs.exe'
-          $sha = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash
-          ./tools/windows-console/verify-windows-subsystem.ps1 -ProductionMain apps/desktop-gpui/src/main.rs -ProductionExecutable $bin -ExpectedExecutableSha256 $sha
-          "NUVIO_EXE_SHA=$sha" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Upload the standalone executable
-        if: inputs.output != 'installer'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: windows-x64-executable-${{ inputs.account && 'account' || 'local' }}-${{ inputs.profile }}-${{ github.sha }}
-          path: ${{ runner.temp }}/program/Nuvio-rs.exe
-          if-no-files-found: error
-          retention-days: 7
-      - name: Package
-        if: inputs.output != 'executable'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
           $runtime = Join-Path $env:RUNNER_TEMP 'runtime'
-          $speech = Get-ChildItem (Join-Path $runtime 'audiosync-runtime') -File | ForEach-Object { '--speech-runtime'; $_.FullName }
-          python -B "$env:PACKAGER/package.py" windows `
-            --binary (Join-Path $env:RUNNER_TEMP 'program\Nuvio-rs.exe') `
-            --runtime (Join-Path $runtime 'libmpv-2.dll') --runtime-license "$env:PACKAGER/windows-runtime-notices.txt" `
-            --engine (Join-Path $runtime 'binaries\nuvio_engine.dll') --engine (Join-Path $runtime 'binaries\nuvio-usenet.exe') `
-            @speech --licenses (Join-Path $runtime 'licenses') `
-            --makensis (Join-Path $runtime 'nsis\makensis.exe') --output (Join-Path $env:RUNNER_TEMP 'package')
-      - name: Install, update and remove it on this runner
-        if: inputs.output != 'executable'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $setup = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'package') -File -Filter '*-Setup.exe')
-          if ($setup.Count -ne 1) { throw 'Expected one installer.' }
-          & "$env:PACKAGER/smoke-installer.ps1" -Installer $setup[0].FullName -Folder (Join-Path $env:RUNNER_TEMP 'installed app')
+          $app = Join-Path $env:RUNNER_TEMP 'portable\Nuvio-rs keyboard test'
+          $null = New-Item -ItemType Directory -Path $app
+          Copy-Item "apps/desktop-gpui/target/$env:TARGET/release/nuvio-gpui.exe" (Join-Path $app 'Nuvio-rs-keyboard-test.exe')
+          Copy-Item (Join-Path $runtime 'libmpv-2.dll') $app
+          foreach ($folder in 'binaries', 'audiosync-runtime', 'licenses') {
+            Copy-Item (Join-Path $runtime $folder) $app -Recurse
+          }
+          Copy-Item LICENSE (Join-Path $app 'LICENSE.txt')
+          Copy-Item apps/desktop-gpui/tools/package-native/windows-runtime-notices.txt (Join-Path $app 'RuntimeNotices.txt')
+          Get-ChildItem $app -Recurse -File | Select-Object Length, FullName | Format-Table -AutoSize
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.output != 'executable'
         with:
-          name: windows-x64-installer-${{ inputs.account && 'account' || 'local' }}-${{ inputs.profile }}-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/package/*-Setup.exe
-            ${{ runner.temp }}/package/SHA256SUMS
+          name: Nuvio-rs-keyboard-test
+          path: ${{ runner.temp }}/portable
           if-no-files-found: error
           retention-days: 7
-      - name: Check the local profile window with outbound traffic blocked
-        if: inputs.verify && !inputs.account
-        timeout-minutes: 5
-        run: |
-          ./tools/platform-gui/verify-windows-visible-client.ps1 -SelfTest
-          $bin = Join-Path $env:RUNNER_TEMP 'program\Nuvio-rs.exe'
-          ./tools/platform-gui/verify-windows-visible-client.ps1 -Executable $bin -ExpectedSha256 $env:NUVIO_EXE_SHA
-      - name: Prepare optional bounded client-only offline OCR observer from Windows SDK
-        if: inputs.verify && inputs.account
-        working-directory: apps/desktop-gpui
-        timeout-minutes: 3
-        run: |
-          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $install=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
-          if (!$install) { Write-Host 'No offline C++ OCR observer; UI Automation proof remains required.'; exit 0 }
-          $dev=Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
-          $src=(Resolve-Path ../../tools/official-account/auth-client-ocr.cpp).Path
-          $out=Join-Path $env:RUNNER_TEMP 'auth-client-ocr.dll'
-          $batch=Join-Path $env:RUNNER_TEMP 'build-auth-observer.cmd'
-          @("@echo off", ('call "'+$dev+'" >nul'), 'if errorlevel 1 exit /b 1', ('cl.exe /nologo /LD /EHsc /std:c++20 /utf-8 /I "%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" "'+$src+'" /link /OUT:"'+$out+'" windowsapp.lib user32.lib gdi32.lib dwmapi.lib'), 'exit /b %errorlevel%') | Set-Content -LiteralPath $batch -Encoding ascii
-          Push-Location $env:RUNNER_TEMP
-          try { & $batch; $code=$LASTEXITCODE } finally { Pop-Location }
-          if ($code -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)) { Write-Host 'Optional OCR observer not available; no weaker evidence accepted.'; exit 0 }
-          $hash=(Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash
-          "NUVIO_LOCAL_OCR_SHA=$hash" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Observe actual account-enabled login UI in disposable fresh runner with exact app outbound block
-        if: inputs.verify && inputs.account
-        working-directory: apps/desktop-gpui
-        timeout-minutes: 5
-        # The probe refuses noninteractive sessions, dirty profile, ineffective
-        # firewall or inaccessible UIA controls; no real sign-in submission.
-        run: |
-          $bin=Join-Path $env:RUNNER_TEMP 'official-account-artifact\nuvio-gpui-account-enabled.exe'
-          $inspector=Join-Path $env:RUNNER_TEMP 'no-console.exe'
-          rustc --edition 2024 --target x86_64-pc-windows-msvc -C opt-level=2 ../../tools/windows-console/no-console.rs -o $inspector
-          if ($LASTEXITCODE -ne 0) { throw 'Windows console inspector failed to link' }
-          $inspectSha=(Get-FileHash -LiteralPath $inspector -Algorithm SHA256).Hash
-          & ../../tools/official-account/verify-windows-account-login.ps1 -Executable $bin -ExpectedSha256 $env:NUVIO_EXE_SHA -NoConsoleInspector $inspector -InspectorExpectedSha256 $inspectSha
-      - name: Install authenticated official MSYS2 UCRT packages on the disposable runner
-        id: runtime
-        if: "!cancelled() && inputs.verify && steps.program.outcome == 'success'"
-        working-directory: apps/desktop-gpui
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -B ../../tools/msys2-siglevel/test_sigpolicy.py
-          if ($LASTEXITCODE -ne 0) { throw 'Signature policy self-test failed' }
-          $msys = 'C:\msys64\usr\bin\bash.exe'
-          if (!(Test-Path -LiteralPath $msys)) { throw 'Runner MSYS2 distribution unavailable' }
-          function Msys([string]$script) {
-            & $msys --login -c $script
-            if ($LASTEXITCODE -ne 0) { throw "MSYS2 package verification or install failed: $LASTEXITCODE" }
-          }
-          function Assert-Msys2Policy {
-            python -B ../../tools/msys2-siglevel/sigpolicy.py
-            if ($LASTEXITCODE -ne 0) { throw 'Required official MSYS2 package signature trust not established' }
-          }
-          Assert-Msys2Policy
-          # MSYS2 documented full upgrade, repeated for core updates. No partial sync/upgrade.
-          Msys 'pacman -Syu --noconfirm'
-          Msys 'pacman -Syu --noconfirm'
-          Assert-Msys2Policy
-          Msys 'pacman -S --needed --noconfirm ucrt64/mingw-w64-ucrt-x86_64-mpv ucrt64/mingw-w64-ucrt-x86_64-ffmpeg'
-          Msys 'set -eu; pacman -Q mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-ffmpeg; pacman -Qi mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-ffmpeg; pacman -Qkk mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-ffmpeg'
-          if (!(Test-Path -LiteralPath 'C:\msys64\ucrt64\bin\libmpv-2.dll')) { throw 'Signed UCRT libmpv package is missing its declared DLL' }
-          if (!(Test-Path -LiteralPath 'C:\msys64\ucrt64\bin\ffmpeg.exe')) { throw 'Signed UCRT ffmpeg package is missing its executable' }
-      - name: Compile decoder tests with native SDK
-        id: decoder
-        if: "!cancelled() && steps.runtime.outcome == 'success'"
-        working-directory: apps/desktop-gpui
-        run: cargo test --locked --no-run --bin nuvio-gpui
-      - name: Decode generated media on Windows MSVC and verify loaded library identity
-        if: "!cancelled() && steps.decoder.outcome == 'success'"
-        working-directory: apps/desktop-gpui
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # Only runtime dependencies available to the decoder step; never use MSYS2 Cargo.
-          $nativeRuntime = 'C:\msys64\ucrt64\bin'
-          $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
-          $python = (Get-Command python.exe -ErrorAction Stop).Source
-          $env:PATH = "$nativeRuntime;$env:PATH"
-          if ((Get-Command cargo.exe -ErrorAction Stop).Source -ne $cargo) { throw 'Unexpected Cargo shadowing' }
-          & $python tools/test-native-decoder.py --libmpv "$nativeRuntime\libmpv-2.dll" --ffmpeg "$nativeRuntime\ffmpeg.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Native local media decoder verification failed' }
