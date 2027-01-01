@@ -464,7 +464,16 @@ impl Player {
             "escape" if self.playback_panel_open() => self.clear_playback_panel(),
             "escape" if self.panel.is_some() => self.panel = None,
             "escape" if self.pip.is_some() || self.opening_pip => self.close_pip(cx),
-            "escape" if window.is_fullscreen() => self.embedded_fullscreen(window, cx),
+            "escape"
+                if crate::start_fullscreen::leaves_first(
+                    window.is_fullscreen(),
+                    self.desktop.is_some(),
+                    self.fullscreen_before_player,
+                    crate::start_fullscreen::is_on(),
+                ) =>
+            {
+                self.embedded_fullscreen(window, cx)
+            }
             "escape" if self.commands.is_some() || self.output.error.is_some() => self.dismiss_player(cx),
             "escape" => window.remove_window(),
             "o" if self.desktop.is_none() && self.commands.is_none() => self.pick(cx),

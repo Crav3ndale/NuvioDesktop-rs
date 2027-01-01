@@ -5,6 +5,10 @@ use super::*;
 pub(super) const FAST_PICKER: &str = "Fast profile picker";
 pub(super) const FAST_PICKER_ABOUT: &str = "Show saved profile names and initials on this device while Nuvio checks your account at startup. PINs still apply.";
 
+pub(super) const FULLSCREEN: &str = "Open in fullscreen";
+pub(super) const FULLSCREEN_ABOUT: &str =
+    "Start Nuvio in fullscreen on this device, for a TV or projector. F11 still switches it at any time.";
+
 pub(super) fn account(p: Div, a: &Desktop, cx: &Context<Player>) -> Div {
     let cloud = matches!(a.host, Some(Host::Cloud(..)));
     let user = a.native_settings.account_user();
@@ -148,18 +152,30 @@ fn sign_out(downloads: bool, cx: &Context<Player>) -> Dialog {
 }
 
 pub(super) fn advanced(mut p: Div, a: &Desktop, cx: &Context<Player>) -> Div {
-    use crate::close_to_tray;
+    use crate::{close_to_tray, start_fullscreen};
+    let mut behavior = vec![Row::switch(
+        "start-fullscreen",
+        FULLSCREEN,
+        FULLSCREEN_ABOUT,
+        start_fullscreen::is_on(),
+        |on, v, cx| {
+            if !start_fullscreen::choose(on) {
+                v.app().notify("Could not save this setting.".into());
+            }
+            cx.notify();
+        },
+    )];
     if close_to_tray::SUPPORTED {
-        let tray = Row::switch(
+        behavior.push(Row::switch(
             "close-to-tray",
             say(cx, "settings_advanced_close_to_tray"),
             say(cx, "settings_advanced_close_to_tray_description"),
             close_to_tray::is_on(cx),
             |on, _, cx| close_to_tray::set(on, cx),
-        );
-        let title = say(cx, "settings_advanced_section_window_behavior");
-        p = p.child(section(title, vec![tray], a, cx));
+        ));
     }
+    let title = say(cx, "settings_advanced_section_window_behavior");
+    p = p.child(section(title, behavior, a, cx));
     if let Some((user, remembers)) = a.native_settings.account.as_ref() {
         let registered = !user.is_anonymous;
         let user = user.clone();
