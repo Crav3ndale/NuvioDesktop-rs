@@ -559,6 +559,8 @@ impl Player {
                     }
                     v.set_party_title(party, cx);
                     v.app().presence.begin(presence_allowed, &s);
+                    #[cfg(target_os = "linux")]
+                    v.describe_media(discord::episode_label(&s), discord::public_poster(&s));
                     let (tx, mut rx) = tokio::sync::watch::channel(None);
                     let marker = services::resume_launch::Marker::from_session(&s);
                     let normal_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -48,21 +48,25 @@ fn public_playback(session: &WatchProgressPlaybackSession) -> Option<PublicPlayb
     if !session.imdb_id.as_deref().is_some_and(public_id) && !public_id(&session.parent_meta_id) {
         return None;
     }
-    let episode_label = session
-        .season_number
-        .zip(session.episode_number)
-        .map(|(season, episode)| {
-            let label = format!("S{season}E{episode}");
-            match session.episode_title.as_deref().map(str::trim) {
-                Some(title) if !title.is_empty() => format!("{label} - {title}"),
-                _ => label,
-            }
-        });
     Some(PublicPlayback {
         title: session.title.clone(),
-        episode_label,
-        poster_url: session.poster.as_deref().and_then(poster::public_poster),
+        episode_label: episode_label(session),
+        poster_url: public_poster(session),
     })
+}
+
+pub(super) fn episode_label(session: &WatchProgressPlaybackSession) -> Option<String> {
+    let (season, episode) = session.season_number.zip(session.episode_number)?;
+    let label = format!("S{season}E{episode}");
+    Some(match session.episode_title.as_deref().map(str::trim) {
+        Some(title) if !title.is_empty() => format!("{label} - {title}"),
+        _ => label,
+    })
+}
+
+/// One without a key of the user in it.
+pub(super) fn public_poster(session: &WatchProgressPlaybackSession) -> Option<String> {
+    session.poster.as_deref().and_then(poster::public_poster)
 }
 
 #[derive(Clone, Copy)]

@@ -34,7 +34,7 @@ finish-args:
   - --filesystem=xdg-run/pipewire-0:ro
   - --filesystem=xdg-run/discord-ipc-0
   - --filesystem=xdg-run/app/com.discordapp.Discord:create
-  # For the media keys, once the app answers them.
+  # For the media keys.
   - --own-name=org.mpris.MediaPlayer2.nuvio_rs.*
   - --talk-name=org.freedesktop.ScreenSaver
   - --talk-name=org.gnome.SessionManager

@@ -121,6 +121,10 @@ static_vcruntime = "3"
 cc = "1"
 winresource = "0.1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The media keys without a desktop that could see the test.
+zbus = { version = "5", features = ["p2p"] }
+
 [dev-dependencies]
 # Directly exercise profile-scoped SQLite transactions in the isolated native Catalogs workflow.
 rusqlite = { version = "0.44", features = ["bundled"] }

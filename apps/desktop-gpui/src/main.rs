@@ -20,6 +20,8 @@ mod locale_format;
 mod mac_menu;
 mod main_window_state;
 #[cfg(target_os = "linux")]
+mod media_keys;
+#[cfg(target_os = "linux")]
 mod menu_entry;
 mod player;
 mod player_volume;
@@ -365,6 +367,8 @@ struct Player {
     desktop: Option<desktop::Desktop>,
     focus: FocusHandle,
     commands: Option<player::Connection>,
+    #[cfg(target_os = "linux")]
+    media_keys: Option<media_keys::MediaKeys>,
     /// What libmpv draws into where it has a window of its own, under this one or the floating one.
     surface: Option<std::sync::Arc<video_surface::VideoSurface>>,
     /// The main window, for `surface`.
@@ -518,6 +522,8 @@ impl Player {
             desktop: None,
             focus,
             commands: None,
+            #[cfg(target_os = "linux")]
+            media_keys: None,
             surface: None,
             surface_host,
             glass: [false; 2],
@@ -614,6 +620,8 @@ impl Player {
             self.observe_auto_stream(cx);
             self.forget_failed_link();
         }
+        #[cfg(target_os = "linux")]
+        self.tell_media_keys();
         self.party_snapshot();
         self.update_auto_next(cx);
         self.match_player_badges(cx);
@@ -642,6 +650,10 @@ impl Player {
         self.local_sync.media = None;
         self.clear_playback_panel();
         self.commands = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.media_keys = None;
+        }
         self.release_surface(cx);
         self.landing_notice = None;
         self.control_notice = None;
@@ -746,6 +758,8 @@ impl Player {
                 }
                 self.commands = Some(commands);
                 self.local_sync.media = sync_media;
+                #[cfg(target_os = "linux")]
+                self.start_media_keys(cx);
                 self.interact(cx);
                 self.updates = Some(cx.spawn(async move |this, cx| {
                     while updates.changed().await.is_ok() {

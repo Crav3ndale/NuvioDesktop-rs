@@ -129,6 +129,27 @@ done
 if ((!restored)); then echo 'Fullscreen exit failed to restore atom and exact client size.' >&2; exit 1; fi
 echo 'Fullscreen exit: original client size restored.'
 show_motion "$main" 'Restored main'
+media(){
+  dbus-send --session --print-reply=literal --reply-timeout=5000 \
+    --dest="org.mpris.MediaPlayer2.nuvio_rs.instance$app" /org/mpris/MediaPlayer2 "$@"
+}
+playback_is(){
+  local status
+  for ((i=0;i<50;i++)); do
+    status=$(media org.freedesktop.DBus.Properties.Get string:org.mpris.MediaPlayer2.Player string:PlaybackStatus) || return 1
+    if grep -qw "$1" <<<"$status"; then return 0; fi
+    sleep .1
+  done
+  return 1
+}
+playback_is Playing || { echo 'The media controls do not say that the video plays.' >&2; exit 1; }
+media org.mpris.MediaPlayer2.Player.PlayPause
+playback_is Paused || { echo 'The media key did not pause the video.' >&2; exit 1; }
+media org.mpris.MediaPlayer2.Player.Play
+playback_is Playing || { echo 'The media key did not resume the video.' >&2; exit 1; }
+echo 'Media keys: paused and resumed over the session bus.'
+xdotool mousemove 3 3
+show_motion "$main" 'Main after the media keys'
 focus "$main"; xdotool key p
 pip=$(wait_window "$main") || { echo 'No unique distinct visible PiP client for app PID.' >&2; exit 1; }
 [[ "$pip" != "$main" ]]
