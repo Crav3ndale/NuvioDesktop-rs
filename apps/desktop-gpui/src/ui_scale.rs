@@ -57,11 +57,8 @@ fn read(file: &Path) -> u16 {
         .filter(|size| SIZES.contains(size))
         .unwrap_or(100)
 }
-fn write(file: &Path, size: u16) -> std::io::Result<()> {
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(file, format!("{KEY}={size}\n"))
+fn write(file: &Path, size: u16) -> std::result::Result<(), nuvio_storage::StorageError> {
+    nuvio_storage::settings_file::write_atomically(file, format!("{KEY}={size}\n").as_bytes())
 }
 
 /// Before the window opens, so that it is never shown at another size first.
@@ -71,12 +68,14 @@ pub(crate) fn load() {
 pub(crate) fn chosen() -> u16 {
     CHOSEN.get()
 }
-/// The main window takes it over in `follow`, once the caller has notified the player.
-pub(crate) fn choose(size: u16) {
+/// Apply the choice for this session and report whether it will survive a restart.
+#[must_use]
+pub(crate) fn choose(size: u16) -> bool {
+    choose_at(file().as_deref(), size)
+}
+fn choose_at(path: Option<&Path>, size: u16) -> bool {
     CHOSEN.set(size);
-    if file().is_none_or(|file| write(&file, size).is_err()) {
-        eprintln!("Nuvio could not save the interface size.");
-    }
+    path.is_some_and(|file| write(file, size).is_ok())
 }
 
 /// The app with this platform's own windows, scaled as above.
@@ -523,6 +522,21 @@ mod tests {
         CHOSEN.set(80);
         assert!((for_window(large, true) - 0.944).abs() < 1e-4);
         assert_eq!(for_window(large, false), 1.);
+        CHOSEN.set(100);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_session_size_and_the_last_saved_preference() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("size.properties");
+        assert!(choose_at(Some(&file), 80));
+        assert!(!choose_at(None, 90));
+        assert_eq!(chosen(), 90);
+        // A directory in place of the temporary file forces the write to fail.
+        std::fs::create_dir(file.with_extension("properties.tmp")).unwrap();
+        assert!(!choose_at(Some(&file), 125));
+        assert_eq!(chosen(), 125);
+        assert_eq!(read(&file), 80);
         CHOSEN.set(100);
     }
 

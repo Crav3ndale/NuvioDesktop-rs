@@ -1,5 +1,5 @@
 //! Settings → Appearance (`AppearancePage.svelte`): the themes, the editor of the user's own colour,
-//! AMOLED black and the language of the app.
+//! AMOLED black, interface size and the language of the app.
 use super::controls::{
     Dialog, Pick, Row, Slider, Track, bar, fill, group, one_of, say, section, slides, titled, words,
 };
@@ -99,9 +99,10 @@ pub(super) fn screen(p: Div, a: &Desktop, width: f32, cx: &Context<Player>) -> D
     let size = Row::open(
         "interface-size",
         say(cx, "settings_appearance_interface_size"),
-        format!("{}%", ui_scale::chosen()),
+        say(cx, "settings_appearance_interface_size_description"),
         |v, cx| v.ask_setting(sizes, cx),
-    );
+    )
+    .value(format!("{}%", ui_scale::chosen()));
     p.child(theme.child(group(a).child(themes(&data.theme, width, cx))))
         .child(section(
             say(cx, "settings_appearance_section_display"),
@@ -261,13 +262,18 @@ fn themes(theme: &service::ThemeProfile, width: f32, cx: &Context<Player>) -> Di
 
 fn sizes(_: &Desktop, cx: &Context<Player>) -> Dialog {
     let pick = |size: u16| {
-        Pick::new(format!("{size}%"), size == ui_scale::chosen(), move |_, cx| {
-            ui_scale::choose(size);
+        Pick::new(format!("{size}%"), size == ui_scale::chosen(), move |v, cx| {
+            if !ui_scale::choose(size) {
+                v.app()
+                    .notify(say(cx, "settings_appearance_interface_size_save_failed").into());
+            }
             cx.notify();
         })
     };
     Dialog {
-        message: say(cx, "settings_appearance_interface_size_description").into(),
+        // Keep every option reachable even at 125% in the smallest window.
+        sheet: true,
+        dense: true,
         ..one_of(
             say(cx, "settings_appearance_interface_size"),
             ui_scale::SIZES.into_iter().map(pick).collect(),
