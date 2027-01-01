@@ -407,6 +407,8 @@ pub(super) fn line(row: Row, first: bool, last: bool, a: &Desktop, cx: &Context<
             if activate_key(event) {
                 cx.stop_propagation();
                 act(v, cx);
+                // A pointer draws the page again by itself.
+                cx.notify();
             }
         }))
         .into_any_element()
