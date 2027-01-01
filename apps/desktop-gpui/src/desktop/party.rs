@@ -341,6 +341,7 @@ fn meant(command: Command, paused: bool, at: i64, duration: i64) -> Command {
     };
     match command {
         Command::Toggle => Command::SetPaused(!paused),
+        Command::Resume => Command::SetPaused(false),
         Command::SeekBy(by) => Command::SeekTo(within(at + by)),
         Command::SeekTo(to) => Command::SeekTo(within(to)),
         command => command,
@@ -894,6 +895,7 @@ mod tests {
     fn the_others_are_told_a_state_and_a_place() {
         let of = |command| meant(command, true, 5_000, 60_000);
         assert!(matches!(of(Command::Toggle), Command::SetPaused(false)));
+        assert!(matches!(of(Command::Resume), Command::SetPaused(false)));
         assert!(matches!(of(Command::SeekBy(-10_000)), Command::SeekTo(0)));
         assert!(matches!(of(Command::SeekBy(10_000)), Command::SeekTo(15_000)));
         assert!(matches!(of(Command::SeekTo(90_000)), Command::SeekTo(60_000)));

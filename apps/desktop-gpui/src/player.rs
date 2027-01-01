@@ -39,6 +39,9 @@ pub enum Command {
     ApplySubtitleCue(u64, usize),
     Toggle,
     SetPaused(bool),
+    /// Plays, and a video that ended from its start. Asking twice is the same as once.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Resume,
     SeekBy(i64),
     SeekTo(i64),
     Volume(f64),
@@ -206,6 +209,12 @@ impl Command {
             }
             Self::Toggle => session.set_paused(!session.is_paused()),
             Self::SetPaused(paused) => session.set_paused(paused),
+            Self::Resume => {
+                if session.is_ended() {
+                    session.seek_to_ms(0);
+                }
+                session.set_paused(false);
+            }
             Self::SeekBy(ms) => session.seek_by_ms(ms),
             Self::SeekTo(ms) => session.seek_to_ms(ms),
             Self::Volume(level) => session.set_volume(level),
@@ -2258,6 +2267,24 @@ mod tests {
             });
             commands.tx.send(Command::Toggle).unwrap();
             wait_for(&updates, |out| out.playback.paused);
+            // Media keys pressed quickly at the end: the last one counts.
+            for (keys, paused) in [
+                ([Command::Resume, Command::Resume], false),
+                ([Command::Resume, Command::SetPaused(true)], true),
+            ] {
+                commands.tx.send(Command::SeekTo(19_800)).unwrap();
+                commands.tx.send(Command::SetPaused(false)).unwrap();
+                wait_for(&updates, |out| out.playback.ended);
+                for key in keys {
+                    commands.tx.send(key).unwrap();
+                }
+                wait_for(&updates, |out| {
+                    !out.playback.ended
+                        && out.playback.paused == paused
+                        && out.playback.position_ms < 5_000
+                        && (paused || out.playback.position_ms > 300)
+                });
+            }
             drop(commands);
             let deadline = Instant::now() + Duration::from_secs(3);
             while updates.has_changed().is_ok() {
