@@ -758,6 +758,11 @@ impl Database {
         Ok(())
     }
 
+    /// Whether [`Database::set_setting`] can keep a secret.
+    pub fn keeps_secrets(&self) -> bool {
+        !self.require_secret_cipher || self.cipher().is_some()
+    }
+
     /// Atomically change the existing protected Usenet source document for one profile.
     /// A sealed row that cannot be read is not an empty document and cannot be replaced.
     pub fn edit_usenet_sources(

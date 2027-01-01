@@ -1,9 +1,13 @@
 //! `SimklAuthModels.kt`, `SimklPinAuthorization.kt`, `SimklAuthRepository.kt` and
 //! `SimklPlatform.desktop.kt` (`SimklAuthStorage`) at `upstream/Dev` @ `3bc13a527`, desktop path:
-//! the PIN sign-in (`/oauth/pin`, polling `/oauth/pin/{code}`), the per-profile metadata and
+//! the sign-in with a code, the per-profile metadata and
 //! access token, the user settings (`/users/settings`) and the generation that drops the work of
 //! a previous account or profile. The browser redirect (PKCE) flow is the mobile path and is not
 //! used on desktop.
+//!
+//! Simkl ends the sign-in of upstream (`/oauth/pin`) around April 2027, and a client ID made for the new one
+//! (`/oauth2/device`) does not work with it. So the new one is asked first, and the older one only when Simkl
+//! says that the client ID is not for it. The new access tokens last a week and are renewed (`api.rs`).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::api::{
-    SimklApiClient, SimklApiRequest, SimklCredentialSource, SimklHttpEngine, SimklHttpMethod, SimklNowFn,
-    SimklRetryPolicy, SimklSleepFn, encode_url_parameter,
+    SimklApiClient, SimklApiRequest, SimklCredentialSource, SimklGrant, SimklHttpEngine, SimklHttpMethod,
+    SimklNowFn, SimklRetryPolicy, SimklSleepFn, SimklTokens, encode_url_parameter,
 };
 use super::rewatch::{FREE_PLAN, is_rewatch_plan_eligible};
 
@@ -20,6 +24,15 @@ use super::rewatch::{FREE_PLAN, is_rewatch_plan_eligible};
 pub const METADATA_KEY: &str = "simkl_auth_metadata";
 pub const ACCESS_TOKEN_KEY: &str = "simkl_access_token";
 pub const CODE_VERIFIER_KEY: &str = "simkl_code_verifier";
+pub const REFRESH_TOKEN_KEY: &str = "simkl_refresh_token";
+/// What the pending sign-in asks for its tokens with.
+pub const DEVICE_CODE_KEY: &str = "simkl_device_code";
+/// Without the second the tokens could not write, and Simkl would not say so.
+const SCOPE: &str = "media:read media:write";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// A token is renewed this long before it ends.
+const RENEWAL_MS: i64 = 24 * 60 * 60 * 1_000;
+const SLOW_DOWN_SECONDS: i32 = 5;
 /// `TOKEN_EXPIRY_SKEW_MS`.
 const TOKEN_EXPIRY_SKEW_MS: i64 = 60_000;
 
@@ -160,6 +173,9 @@ pub struct SimklPinResponse {
     pub user_code: Option<String>,
     #[serde(default)]
     pub verification_uri: Option<String>,
+    /// With the code already filled in.
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
     #[serde(default)]
     pub verification_url: Option<String>,
     #[serde(default)]
@@ -182,8 +198,9 @@ pub struct SimklPendingPinAuthorization {
 /// `SimklPinPollResult`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimklPinPollResult {
-    Authorized(String),
+    Authorized(SimklTokens),
     Pending,
+    SlowDown,
     Gone,
     Failed,
 }
@@ -227,13 +244,10 @@ impl SimklPinResponse {
         if not_blank(&self.device_code) {
             SimklPinPollResult::Gone
         } else if ok("OK") && not_blank(&self.access_token) {
-            SimklPinPollResult::Authorized(
-                self.access_token
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-            )
+            SimklPinPollResult::Authorized(SimklTokens {
+                access_token: trimmed(&self.access_token).unwrap_or_default(),
+                ..Default::default()
+            })
         } else if ok("KO") {
             SimklPinPollResult::Pending
         } else {
@@ -308,6 +322,8 @@ struct Inner {
     generation: u64,
     stored: SimklStoredAuthState,
     access_token: Option<String>,
+    refresh_token: Option<String>,
+    device_code: Option<String>,
     is_loading: bool,
     error: Option<SimklAuthError>,
 }
@@ -417,7 +433,14 @@ impl SimklAuthRepository {
             .persistence
             .read(profile_id, ACCESS_TOKEN_KEY)
             .filter(|token| !token.trim().is_empty());
+        let saved = |key| {
+            let value = self.persistence.read(profile_id, key);
+            value.filter(|value| !value.trim().is_empty())
+        };
+        inner.refresh_token = saved(REFRESH_TOKEN_KEY);
+        inner.device_code = saved(DEVICE_CODE_KEY);
         if inner.access_token.is_some()
+            && inner.refresh_token.is_none()
             && inner
                 .stored
                 .token_expires_at_epoch_ms
@@ -448,7 +471,33 @@ impl SimklAuthRepository {
 
     fn clear_pending(&self, inner: &mut Inner) {
         self.persistence.write(inner.profile_id, CODE_VERIFIER_KEY, None);
+        self.persistence.write(inner.profile_id, DEVICE_CODE_KEY, None);
+        inner.device_code = None;
         inner.stored.clear_pending();
+    }
+
+    /// Returns what the account could still be used with.
+    fn forget_tokens(&self, inner: &mut Inner) -> Option<String> {
+        self.persistence.write(inner.profile_id, ACCESS_TOKEN_KEY, None);
+        self.persistence.write(inner.profile_id, REFRESH_TOKEN_KEY, None);
+        inner.access_token = None;
+        inner.refresh_token.take()
+    }
+
+    fn keep_tokens(&self, inner: &mut Inner, tokens: SimklTokens) {
+        let token = tokens.access_token.trim().to_owned();
+        self.persistence
+            .write(inner.profile_id, ACCESS_TOKEN_KEY, Some(&token));
+        inner.access_token = Some(token);
+        // Renewing gives the same one again, or none.
+        if let Some(token) = trimmed(&tokens.refresh_token) {
+            self.persistence
+                .write(inner.profile_id, REFRESH_TOKEN_KEY, Some(&token));
+            inner.refresh_token = Some(token);
+        }
+        let lasts = tokens.expires_in.filter(|_| inner.refresh_token.is_some());
+        inner.stored.token_expires_at_epoch_ms = lasts.map(|seconds| self.now() + seconds.max(0) * 1_000);
+        self.persist(inner);
     }
 
     fn publish(&self, inner: &Inner) {
@@ -558,24 +607,39 @@ impl SimklAuthRepository {
         api: &SimklApiClient<E>,
         generation: u64,
     ) -> Option<SimklPinPlan> {
-        let mut request = SimklApiRequest::new(SimklHttpMethod::Get, "/oauth/pin");
-        request.requires_authentication = false;
-        request.retry_policy = SimklRetryPolicy::Never;
-        let response = match api.execute(&request).await {
-            Ok(response) => Some(response),
+        let device = api.execute(&api.oauth2("device", &[("scope", SCOPE)])).await;
+        let older = device.as_ref().is_err_and(|error| error.status() == Some(401));
+        let answer = if older {
+            let mut request = SimklApiRequest::new(SimklHttpMethod::Get, "/oauth/pin");
+            request.requires_authentication = false;
+            request.retry_policy = SimklRetryPolicy::Never;
+            api.execute(&request).await
+        } else {
+            device
+        };
+        let response = match answer {
+            Ok(response) => serde_json::from_str::<SimklPinResponse>(&response.body).ok(),
             Err(error) => {
                 log::warn!("Failed to start Simkl PIN authorization: {error}");
                 None
             }
+        };
+        let (response, device_code) = match response {
+            Some(mut response) if !older => {
+                let code = trimmed(&response.device_code);
+                response.result = code.is_some().then(|| "OK".into());
+                let complete = trimmed(&response.verification_uri_complete);
+                response.verification_uri = complete.or(response.verification_uri);
+                (Some(response), code)
+            }
+            response => (response, None),
         };
         let now = self.now();
         let mut inner = lock(&self.inner);
         if inner.generation != generation {
             return None;
         }
-        let pending = response
-            .and_then(|response| serde_json::from_str::<SimklPinResponse>(&response.body).ok())
-            .and_then(|response| response.to_pending_authorization(now));
+        let pending = response.and_then(|response| response.to_pending_authorization(now));
         let Some(pending) = pending else {
             self.clear_pending(&mut inner);
             self.persist(&inner);
@@ -585,6 +649,9 @@ impl SimklAuthRepository {
             return None;
         };
         self.persistence.write(inner.profile_id, CODE_VERIFIER_KEY, None);
+        self.persistence
+            .write(inner.profile_id, DEVICE_CODE_KEY, device_code.as_deref());
+        inner.device_code = device_code;
         inner.stored.pending_authorization_state = None;
         inner.stored.pending_authorization_started_at_epoch_ms = Some(now);
         inner.stored.pending_pin_user_code = Some(pending.user_code);
@@ -642,11 +709,12 @@ impl SimklAuthRepository {
         plan: &SimklPinPlan,
         sleep: &SimklSleepFn,
     ) -> SimklPinOutcome {
+        let mut interval_seconds = plan.interval_seconds;
         while self.is_current_pin(plan) {
             if self.expire_if_due() {
                 return SimklPinOutcome::Stopped;
             }
-            sleep(i64::from(plan.interval_seconds) * 1_000).await;
+            sleep(i64::from(interval_seconds) * 1_000).await;
             if !self.is_current_pin(plan) {
                 return SimklPinOutcome::Stopped;
             }
@@ -654,14 +722,20 @@ impl SimklAuthRepository {
                 return SimklPinOutcome::Stopped;
             }
             match self.poll_pin_once(api, &plan.user_code).await {
-                SimklPinPollResult::Authorized(token) => {
-                    return if self.complete_pin_authorization(api, token, plan.generation).await {
+                SimklPinPollResult::Authorized(tokens) => {
+                    return if self
+                        .complete_pin_authorization(api, tokens, plan.generation)
+                        .await
+                    {
                         SimklPinOutcome::Authorized
                     } else {
                         SimklPinOutcome::Stopped
                     };
                 }
-                SimklPinPollResult::Pending => {
+                result @ (SimklPinPollResult::Pending | SimklPinPollResult::SlowDown) => {
+                    if result == SimklPinPollResult::SlowDown {
+                        interval_seconds += SLOW_DOWN_SECONDS;
+                    }
                     let mut inner = lock(&self.inner);
                     if inner.generation == plan.generation {
                         inner.is_loading = false;
@@ -697,6 +771,10 @@ impl SimklAuthRepository {
         api: &SimklApiClient<E>,
         user_code: &str,
     ) -> SimklPinPollResult {
+        let device_code = lock(&self.inner).device_code.clone();
+        if let Some(device_code) = device_code {
+            return self.poll_device_once(api, &device_code).await;
+        }
         let mut request = SimklApiRequest::new(
             SimklHttpMethod::Get,
             format!("/oauth/pin/{}", encode_url_parameter(user_code)),
@@ -714,11 +792,42 @@ impl SimklAuthRepository {
         }
     }
 
+    async fn poll_device_once<E: SimklHttpEngine>(
+        &self,
+        api: &SimklApiClient<E>,
+        device_code: &str,
+    ) -> SimklPinPollResult {
+        let fields = [("grant_type", DEVICE_GRANT), ("device_code", device_code)];
+        match api.execute(&api.oauth2("token", &fields)).await {
+            Ok(response) => {
+                let tokens = serde_json::from_str::<SimklTokens>(&response.body).ok();
+                let usable = |tokens: &SimklTokens| {
+                    let scope = tokens.scope.as_deref().unwrap_or(SCOPE);
+                    !tokens.access_token.trim().is_empty() && scope.contains("media:write")
+                };
+                tokens
+                    .filter(usable)
+                    .map_or(SimklPinPollResult::Failed, SimklPinPollResult::Authorized)
+            }
+            Err(error) => match (error.error_code(), error.status()) {
+                (Some("authorization_pending"), _) => SimklPinPollResult::Pending,
+                (Some("slow_down"), _) => SimklPinPollResult::SlowDown,
+                (Some("expired_token"), _) => SimklPinPollResult::Gone,
+                // The code outlives a lost connection.
+                (_, None | Some(429 | 500..)) => SimklPinPollResult::Pending,
+                _ => {
+                    log::warn!("Failed to poll Simkl PIN authorization: {error}");
+                    SimklPinPollResult::Failed
+                }
+            },
+        }
+    }
+
     /// `completePinAuthorization`: stores the token, then reads the account.
     async fn complete_pin_authorization<E: SimklHttpEngine>(
         &self,
         api: &SimklApiClient<E>,
-        token: String,
+        tokens: SimklTokens,
         generation: u64,
     ) -> bool {
         let _authorization = self.authorization.lock().await;
@@ -727,12 +836,8 @@ impl SimklAuthRepository {
             if inner.generation != generation {
                 return false;
             }
-            inner.access_token = Some(token.clone());
-            self.persistence
-                .write(inner.profile_id, ACCESS_TOKEN_KEY, Some(&token));
             self.clear_pending(&mut inner);
-            inner.stored.token_expires_at_epoch_ms = None;
-            self.persist(&inner);
+            self.keep_tokens(&mut inner, tokens);
             inner.is_loading = false;
             inner.error = None;
             self.publish(&inner);
@@ -751,17 +856,24 @@ impl SimklAuthRepository {
         self.publish(&inner);
     }
 
-    /// `onDisconnectRequested` (the caller clears the sync state).
-    pub fn disconnect(&self) {
+    /// `onDisconnectRequested` (the caller clears the sync state). Returns what [`Self::revoke`] takes.
+    pub fn disconnect(&self) -> Option<String> {
         let mut inner = lock(&self.inner);
         inner.generation += 1;
-        inner.access_token = None;
-        self.persistence.write(inner.profile_id, ACCESS_TOKEN_KEY, None);
+        let token = self.forget_tokens(&mut inner);
         self.clear_pending(&mut inner);
         inner.stored = SimklStoredAuthState::default();
         self.persist(&inner);
         inner.error = None;
         self.publish(&inner);
+        token
+    }
+
+    /// Ends the sign-in at Simkl too. It answers the same whether it did or not.
+    pub async fn revoke<E: SimklHttpEngine>(&self, api: &SimklApiClient<E>, token: &str) {
+        if let Err(error) = api.execute(&api.oauth2("revoke", &[("token", token)])).await {
+            log::warn!("Failed to revoke the Simkl sign-in: {error}");
+        }
     }
 
     /// `invalidateCredentials` (the caller clears the sync state).
@@ -769,8 +881,7 @@ impl SimklAuthRepository {
         {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
-            inner.access_token = None;
-            self.persistence.write(inner.profile_id, ACCESS_TOKEN_KEY, None);
+            self.forget_tokens(&mut inner);
             self.clear_pending(&mut inner);
             inner.stored = SimklStoredAuthState::default();
             self.persist(&inner);
@@ -785,19 +896,28 @@ impl SimklAuthRepository {
 
     /// `removeStoredProfile`.
     pub fn remove_profile(&self, profile_id: i32) {
-        for key in [METADATA_KEY, ACCESS_TOKEN_KEY, CODE_VERIFIER_KEY] {
+        for key in [
+            METADATA_KEY,
+            ACCESS_TOKEN_KEY,
+            REFRESH_TOKEN_KEY,
+            DEVICE_CODE_KEY,
+            CODE_VERIFIER_KEY,
+        ] {
             self.persistence.write(profile_id, key, None);
         }
     }
 
-    /// `authorizedAccessToken`: the token, unless it expires within a minute.
+    /// `authorizedAccessToken`: the token, unless it expires within a minute and cannot be renewed.
     pub fn authorized_access_token(&self) -> Option<String> {
         let now = self.now();
         let (token, expires_at) = {
             let inner = lock(&self.inner);
             (
                 inner.access_token.clone().filter(|token| !token.is_empty()),
-                inner.stored.token_expires_at_epoch_ms,
+                inner
+                    .stored
+                    .token_expires_at_epoch_ms
+                    .filter(|_| inner.refresh_token.is_none()),
             )
         };
         let token = token?;
@@ -919,6 +1039,34 @@ impl SimklCredentialSource for SimklAuthRepository {
     fn on_unauthorized(&self) {
         self.invalidate_credentials(SimklAuthError::AuthorizationRevoked);
     }
+
+    fn grant(&self, rejected: bool) -> Option<SimklGrant> {
+        let now = self.now();
+        let inner = lock(&self.inner);
+        let ends = inner.stored.token_expires_at_epoch_ms;
+        let due = rejected || ends.is_some_and(|ends| now >= ends - RENEWAL_MS);
+        let refresh_token = inner.refresh_token.clone().filter(|_| due)?;
+        Some(SimklGrant {
+            refresh_token,
+            generation: inner.generation,
+        })
+    }
+
+    fn renewed(&self, grant: &SimklGrant, tokens: SimklTokens) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.generation != grant.generation {
+            return false;
+        }
+        self.keep_tokens(&mut inner, tokens);
+        self.publish(&inner);
+        true
+    }
+
+    fn revoked(&self, grant: &SimklGrant) {
+        if self.generation() == grant.generation {
+            self.on_unauthorized();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1002,6 +1150,9 @@ mod tests {
 
     const PIN: &str = r#"{"result":"OK","device_code":"DEVICE","user_code":"AB12CD","verification_url":"https://simkl.com/pin/","expires_in":900,"interval":5}"#;
 
+    /// What a client ID of the older sign-in gets from the new one.
+    const OLDER: &str = r#"{"error":"invalid_client"}"#;
+
     #[test]
     fn pin_responses_and_poll_results() {
         let response: SimklPinResponse = serde_json::from_str(PIN).unwrap();
@@ -1022,7 +1173,10 @@ mod tests {
         assert_eq!(poll(r#"{"device_code":"x"}"#), SimklPinPollResult::Gone);
         assert_eq!(
             poll(r#"{"result":"OK","access_token":" tok "}"#),
-            SimklPinPollResult::Authorized("tok".into())
+            SimklPinPollResult::Authorized(SimklTokens {
+                access_token: "tok".into(),
+                ..Default::default()
+            })
         );
         assert_eq!(poll(r#"{"result":"KO"}"#), SimklPinPollResult::Pending);
         assert_eq!(poll(r#"{"result":"OK"}"#), SimklPinPollResult::Failed);
@@ -1089,6 +1243,7 @@ mod tests {
             panic!("expected a new PIN request");
         };
         assert!(harness.auth.ui_state().is_loading);
+        harness.engine.reply(401, OLDER);
         harness.engine.reply(200, PIN);
         let plan = harness.auth.request_pin(&harness.api, generation).await.unwrap();
         let state = harness.auth.ui_state();
@@ -1115,15 +1270,15 @@ mod tests {
         );
         let sent = harness.engine.sent();
         assert!(
-            sent[0]
+            sent[1]
                 .url
                 .starts_with("https://api.simkl.com/oauth/pin?client_id=client")
         );
-        assert!(sent[1].url.starts_with("https://api.simkl.com/oauth/pin/AB12CD?"));
-        assert_eq!(sent[3].method, "POST");
-        assert!(sent[3].url.starts_with("https://api.simkl.com/users/settings?"));
+        assert!(sent[2].url.starts_with("https://api.simkl.com/oauth/pin/AB12CD?"));
+        assert_eq!(sent[4].method, "POST");
+        assert!(sent[4].url.starts_with("https://api.simkl.com/users/settings?"));
         assert!(
-            sent[3]
+            sent[4]
                 .headers
                 .contains(&("Authorization".into(), "Bearer token-1".into()))
         );
@@ -1143,6 +1298,7 @@ mod tests {
         let SimklConnectStart::Request { generation } = harness.auth.connect_requested() else {
             panic!();
         };
+        harness.engine.reply(401, OLDER);
         harness.engine.reply(200, PIN);
         harness.auth.request_pin(&harness.api, generation).await.unwrap();
         let SimklConnectStart::Existing { url, .. } = harness.auth.connect_requested() else {
@@ -1171,6 +1327,7 @@ mod tests {
         let SimklConnectStart::Request { generation } = harness.auth.connect_requested() else {
             panic!();
         };
+        harness.engine.reply(401, OLDER);
         harness.engine.reply(200, PIN);
         let plan = harness.auth.request_pin(&harness.api, generation).await.unwrap();
         harness.auth.cancel_authorization();
@@ -1217,5 +1374,168 @@ mod tests {
         );
         assert_eq!(auth.connect_requested(), SimklConnectStart::MissingClientId);
         assert_eq!(auth.ui_state().error, Some(SimklAuthError::MissingClientId));
+    }
+
+    const DEVICE: &str = r#"{"device_code":"DEVICE","user_code":"BDWP-HQPK","verification_uri":"https://simkl.com/pin","verification_uri_complete":"https://simkl.com/pin?user_code=BDWP-HQPK","expires_in":900,"interval":5}"#;
+    const TOKENS: &str = r#"{"access_token":"access-1","token_type":"Bearer","expires_in":604800,"refresh_token":"refresh","scope":"media:read media:write"}"#;
+    const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+
+    fn body(request: &super::super::api::test_support::SentRequest) -> serde_json::Value {
+        serde_json::from_str(&request.body).unwrap()
+    }
+
+    fn bearer(token: &str) -> (String, String) {
+        ("Authorization".into(), format!("Bearer {token}"))
+    }
+
+    fn activities() -> SimklApiRequest {
+        SimklApiRequest::new(SimklHttpMethod::Get, "/sync/activities")
+    }
+
+    async fn asked(harness: &Harness) -> SimklPinPlan {
+        let SimklConnectStart::Request { generation } = harness.auth.connect_requested() else {
+            panic!("expected a new request");
+        };
+        harness.engine.reply(200, DEVICE);
+        harness.auth.request_pin(&harness.api, generation).await.unwrap()
+    }
+
+    /// Signed in the new way, with a week to go.
+    async fn signed_in() -> Harness {
+        let harness = Harness::new();
+        let plan = asked(&harness).await;
+        harness.engine.reply(400, r#"{"error":"authorization_pending"}"#);
+        harness.engine.reply(400, r#"{"error":"slow_down"}"#);
+        harness.engine.fail();
+        harness.engine.reply(200, TOKENS);
+        harness.engine.reply(200, r#"{"user":{"name":"Viewer"}}"#);
+        let sleep = harness.clock.sleep_fn();
+        let outcome = harness.auth.poll_pin(&harness.api, &plan, &sleep).await;
+        assert_eq!(outcome, SimklPinOutcome::Authorized);
+        harness
+    }
+
+    #[tokio::test]
+    async fn the_page_opens_with_the_code_and_a_restart_goes_on_asking() {
+        let harness = Harness::new();
+        asked(&harness).await;
+        let state = harness.auth.ui_state();
+        assert_eq!(state.pending_pin_user_code.as_deref(), Some("BDWP-HQPK"));
+        let page = "https://simkl.com/pin?user_code=BDWP-HQPK";
+        assert_eq!(state.pending_pin_verification_url.as_deref(), Some(page));
+        // The metadata is kept in the clear.
+        let metadata = harness.persistence.read(1, METADATA_KEY).unwrap();
+        assert!(!metadata.contains("DEVICE"));
+        let reloaded = Harness::with_persistence(harness.persistence.clone());
+        let plan = reloaded.auth.polling_plan().unwrap();
+        reloaded.engine.reply(200, TOKENS);
+        reloaded.engine.reply(200, "{}");
+        let sleep = reloaded.clock.sleep_fn();
+        let outcome = reloaded.auth.poll_pin(&reloaded.api, &plan, &sleep).await;
+        assert_eq!(outcome, SimklPinOutcome::Authorized);
+    }
+
+    #[tokio::test]
+    async fn the_new_sign_in_waits_as_it_is_told_and_keeps_its_tokens() {
+        let harness = signed_in().await;
+        assert_eq!(harness.auth.ui_state().username.as_deref(), Some("Viewer"));
+        assert!(harness.persistence.read(1, DEVICE_CODE_KEY).is_none());
+        let refresh = harness.persistence.read(1, REFRESH_TOKEN_KEY);
+        assert_eq!(refresh.as_deref(), Some("refresh"));
+        let sent = harness.engine.sent();
+        assert!(sent[0].url.starts_with("https://api.simkl.com/oauth2/device?"));
+        assert_eq!(body(&sent[0])["scope"], "media:read media:write");
+        assert_eq!(body(&sent[0])["client_id"], "client");
+        assert!(sent[1].url.starts_with("https://api.simkl.com/oauth2/token?"));
+        assert_eq!(body(&sent[1])["device_code"], "DEVICE");
+        assert!(!sent[1].url.contains("DEVICE"));
+        let sleeps = harness.clock.sleeps.lock().unwrap().clone();
+        let waits: Vec<i64> = sleeps.into_iter().filter(|ms| *ms >= 5_000).collect();
+        assert_eq!(waits, [5_000, 5_000, 10_000, 10_000]);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_could_not_write_is_refused() {
+        let harness = Harness::new();
+        let plan = asked(&harness).await;
+        harness.engine.reply(200, &TOKENS.replace(" media:write", ""));
+        let sleep = harness.clock.sleep_fn();
+        let outcome = harness.auth.poll_pin(&harness.api, &plan, &sleep).await;
+        assert_eq!(outcome, SimklPinOutcome::Stopped);
+        assert!(!harness.auth.is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn a_token_is_renewed_on_its_last_day_and_when_it_is_refused() {
+        let harness = signed_in().await;
+        let before = harness.engine.sent().len();
+        harness.engine.reply(200, "{}");
+        harness.api.execute(&activities()).await.unwrap();
+        assert_eq!(harness.engine.sent().len(), before + 1);
+
+        harness.clock.advance(6 * DAY_MS + 1);
+        let renewed = r#"{"access_token":"access-2","expires_in":604800,"refresh_token":"refresh"}"#;
+        harness.engine.reply(200, renewed);
+        harness.engine.reply(200, "{}");
+        harness.api.execute(&activities()).await.unwrap();
+        let sent = harness.engine.sent();
+        assert_eq!(body(&sent[before + 1])["refresh_token"], "refresh");
+        assert!(sent[before + 2].headers.contains(&bearer("access-2")));
+
+        harness.engine.reply(401, "");
+        harness
+            .engine
+            .reply(200, &renewed.replace("access-2", "access-3"));
+        harness.engine.reply(200, "{}");
+        let mut once = activities();
+        once.retry_policy = SimklRetryPolicy::Never;
+        harness.api.execute(&once).await.unwrap();
+        let sent = harness.engine.sent();
+        assert!(sent.last().unwrap().headers.contains(&bearer("access-3")));
+        // A start long after the access token ended goes on with the other one.
+        harness.clock.advance(30 * DAY_MS);
+        harness.auth.select_profile(1);
+        assert!(harness.auth.is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_renewal_signs_out() {
+        let harness = signed_in().await;
+        harness.engine.reply(401, "");
+        harness.engine.reply(503, "");
+        assert!(harness.api.execute(&activities()).await.is_err());
+        assert!(harness.auth.is_authenticated());
+        harness.engine.reply(401, "");
+        harness.engine.reply(400, r#"{"error":"invalid_grant"}"#);
+        assert!(harness.api.execute(&activities()).await.is_err());
+        let state = harness.auth.ui_state();
+        assert_eq!(state.error, Some(SimklAuthError::AuthorizationRevoked));
+        assert!(harness.persistence.read(1, REFRESH_TOKEN_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn another_profile_does_not_get_a_renewed_token() {
+        let harness = signed_in().await;
+        let grant = harness.auth.grant(true).unwrap();
+        harness.auth.select_profile(2);
+        let tokens: SimklTokens = serde_json::from_str(TOKENS).unwrap();
+        assert!(!harness.auth.renewed(&grant, tokens));
+        harness.auth.revoked(&grant);
+        assert!(harness.persistence.read(2, ACCESS_TOKEN_KEY).is_none());
+        assert!(harness.persistence.read(1, REFRESH_TOKEN_KEY).is_some());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_gives_the_token_to_revoke() {
+        let harness = signed_in().await;
+        let token = harness.auth.disconnect().unwrap();
+        harness.engine.reply(200, "");
+        harness.auth.revoke(&harness.api, &token).await;
+        let sent = harness.engine.sent();
+        let last = sent.last().unwrap();
+        assert!(last.url.starts_with("https://api.simkl.com/oauth2/revoke?"));
+        assert_eq!(body(last)["token"], "refresh");
+        assert!(harness.persistence.read(1, REFRESH_TOKEN_KEY).is_none());
+        assert!(!harness.auth.is_authenticated());
     }
 }

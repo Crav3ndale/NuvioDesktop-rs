@@ -26,8 +26,10 @@ const NONCE_LEN: usize = 12;
 const SECRET_KEYS: &[&str] = &[
     // Trakt access + refresh token (`TraktAuthStorage`).
     "trakt_auth_state",
-    // Simkl access token (`SimklAuthStorage`).
+    // Simkl tokens (`SimklAuthStorage`) and the code of a sign-in in progress.
     "simkl_access_token",
+    "simkl_refresh_token",
+    "simkl_device_code",
     // MDBList sign-in payload and personal API key.
     "mdblist_auth_payload",
     "mdblist_api_key",

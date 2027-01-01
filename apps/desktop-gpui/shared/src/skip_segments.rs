@@ -118,9 +118,9 @@ impl SkipSegments {
             return Some(ids.clone());
         }
         let query = Self::simkl_query()?;
-        let search = context
-            .get_text(&format!("{SIMKL_API_BASE_URL}/search/id?{source}={id}&{query}"))
-            .await?;
+        let request = crate::simkl::search_request(context.api, (source.to_owned(), id.to_owned()));
+        let client = crate::simkl::related_client(context.api);
+        let search = client.execute(&request).await.ok()?.body;
         let (simkl_id, kind) = simkl_search_match(&search, None)?;
         let details = context
             .get_text(&format!(
