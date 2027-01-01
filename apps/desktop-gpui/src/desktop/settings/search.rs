@@ -440,6 +440,14 @@ fn entries(
         category,
         section: say("settings_advanced_section_startup"),
     });
+    let fullscreen = Entry {
+        place: Advanced,
+        title: system::FULLSCREEN.to_owned(),
+        about: system::FULLSCREEN_ABOUT.to_owned(),
+        page,
+        category,
+        section: say("settings_advanced_section_window_behavior"),
+    };
     let cache = performance::search(account).map(move |title| Entry {
         place: Advanced,
         title: title.to_owned(),
@@ -474,6 +482,7 @@ fn entries(
                 }
             })
         })
+        .chain([fullscreen])
         .chain(picker)
         .chain(cache)
 }
@@ -606,6 +615,7 @@ mod tests {
 
     #[test]
     fn what_needs_an_account_is_found_with_one() {
+        assert_eq!(hits("open in fullscreen", false), [Advanced]);
         assert_eq!(hits("fast profile picker", true), [Advanced]);
         assert!(found("fast profile picker", entries(true, false, true, |key| key)).is_empty());
         assert_eq!(hits("switch_profile", true), [SwitchProfile]);
